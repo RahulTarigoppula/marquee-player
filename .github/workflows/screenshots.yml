@@ -2,6 +2,9 @@ name: screenshots
 
 # Renders every room (test/screens, tag `screenshot`) on the Linux renderer and publishes the
 # PNGs to the orphan `screenshots` branch. The README links them; reviewers read them there.
+# Run by hand on another branch ("Run workflow", or `gh workflow run screenshots.yml --ref …`)
+# it publishes to `screenshots-<branch>` instead, so work in progress can be looked at without
+# replacing the pictures of main.
 on:
   push:
     branches: [main]
@@ -12,7 +15,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: screenshots
+  group: screenshots-${{ github.ref_name }}
   cancel-in-progress: true
 
 env:
@@ -47,11 +50,16 @@ jobs:
             echo
             for f in "$out"/*.png; do n=$(basename "$f"); echo "## ${n%.png}"; echo; echo "![${n%.png}]($n)"; echo; done
           } > "$out/README.md"
+          target=screenshots
+          if [ "$GITHUB_REF_NAME" != "main" ]; then
+            target="screenshots-$(printf '%s' "$GITHUB_REF_NAME" | tr '/' '-')"
+          fi
           cd "$out"
-          git init -q -b screenshots
+          git init -q -b "$target"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
           git commit -q -m "screenshots for ${GITHUB_SHA::7}"
-          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" screenshots
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" "$target"
+          echo "published to the $target branch"
           ls -la

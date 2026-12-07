@@ -35,6 +35,14 @@ class SkyBand extends StatelessWidget {
   final DateTime? now;
   const SkyBand({super.key, this.now});
 
+  /// How much of the room's height the sky takes, and how strong it is. By night it is the
+  /// room's one large light. By day the wall is already cream: the same band at full strength
+  /// is a saturated stripe behind the title and the first row of cards, so it is a wash near
+  /// the ceiling instead.
+  static const nightHeight = 0.46;
+  static const dayHeight = 0.28;
+  static const dayStrength = 0.4;
+
   @override
   Widget build(BuildContext context) {
     final h = House.of(context);
@@ -45,10 +53,10 @@ class SkyBand extends StatelessWidget {
       child: AnimatedBuilder(
         animation: h.house,
         builder: (context, _) => Opacity(
-          opacity: (0.14 + 0.86 * h.house.value).clamp(0.0, 1.0),
+          opacity: (0.14 + 0.86 * h.house.value).clamp(0.0, 1.0) * (h.matinee ? dayStrength : 1.0),
           child: FractionallySizedBox(
             alignment: Alignment.topCenter,
-            heightFactor: 0.46,
+            heightFactor: h.matinee ? dayHeight : nightHeight,
             widthFactor: 1,
             child: DecoratedBox(
               decoration: BoxDecoration(

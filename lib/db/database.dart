@@ -12,6 +12,54 @@ part 'database.g.dart';
 /// [MarqueeDatabase.playedMarks].
 const int kLobbyRailLimit = 200;
 
+/// One video to mark as watched without playing it (see [MarqueeDatabase.markWatched]).
+class WatchedMark {
+  final String locator;
+  final String displayName;
+  final int sizeBytes;
+  final MovieHash hash;
+
+  /// The video's length when the library knows it.
+  final int? durationMs;
+  final String origin;
+  const WatchedMark({
+    required this.locator,
+    required this.displayName,
+    required this.sizeBytes,
+    required this.hash,
+    this.durationMs,
+    this.origin = 'localPath',
+  });
+}
+
+/// What a marking changed, kept for as long as it can be undone
+/// ([MarqueeDatabase.undoMarks]).
+class MarkUndo {
+  /// Media rows the marking created.
+  final List<int> addedMedia;
+
+  /// Media rows it changed, as they were.
+  final List<MediaRow> changedMedia;
+
+  /// Media rows it deleted.
+  final List<MediaRow> removedMedia;
+
+  /// Each film's resume row as it was, by moviehash; null where there was none.
+  final Map<String, ResumeRow?> resumeBefore;
+  const MarkUndo({
+    this.addedMedia = const [],
+    this.changedMedia = const [],
+    this.removedMedia = const [],
+    this.resumeBefore = const {},
+  });
+
+  /// How many films changed.
+  int get count => resumeBefore.length;
+  bool get isEmpty => resumeBefore.isEmpty;
+}
+
+const _hiddenFoldersKey = 'hidden_folders';
+
 const Duration kSearchCacheTtl = Duration(hours: 24);
 const Duration kArtworkTtl = Duration(days: 180); // TMDB terms: never cache longer than 6 months
 
@@ -124,6 +172,9 @@ class MarqueeDatabase extends _$MarqueeDatabase {
   /// Reactive Lobby rail: media ⋈ resume ⋈ offsets, with the cached subtitle language as a
   /// correlated subquery (the hash_cache primary key answers it). ONE query per change, and a
   /// subtitle download refreshes the card too: hash_cache is one of the watched tables.
+  ///
+  /// Only films that were PLAYED: a video that was just marked as watched in the Library has
+  /// no play date and is not "recently played" (see [markedOnly]).
   Stream<List<LobbyCard>> watchLobby({int limit = kLobbyRailLimit}) {
     final language = subqueryExpression<String>(
       selectOnly(hashCache)
@@ -137,6 +188,7 @@ class MarqueeDatabase extends _$MarqueeDatabase {
             leftOuterJoin(syncOffsets, syncOffsets.moviehash.equalsExp(mediaFiles.moviehash)),
           ])
           ..addColumns([language])
+          ..where(mediaFiles.lastPlayedAt.isNotNull())
           ..orderBy([OrderingTerm.desc(mediaFiles.lastPlayedAt)])
           ..limit(limit);
     return q.watch().map(
@@ -178,54 +230,176 @@ class MarqueeDatabase extends _$MarqueeDatabase {
   /// than that used to lose its progress line and its tick. Narrow on purpose (seven columns,
   /// one join, no subtitle look-up, no order): this can be thousands of rows. The cards carry
   /// no title, sync offset, subtitle language or play date.
-  Future<List<LobbyCard>> playedMarks() async {
-    final q =
-        selectOnly(mediaFiles).join([
-          leftOuterJoin(
-            resumePoints,
-            resumePoints.moviehash.equalsExp(mediaFiles.moviehash),
-            useColumns: false,
-          ),
-        ])..addColumns([
-          mediaFiles.id,
-          mediaFiles.locator,
-          mediaFiles.displayName,
-          mediaFiles.moviehash,
-          mediaFiles.durationMs,
-          resumePoints.positionMs,
-          resumePoints.durationMs,
-        ]);
-    final marks = <LobbyCard>[];
-    for (final row in await q.get()) {
-      final hash = row.read(mediaFiles.moviehash);
-      final durationMs = row.read(mediaFiles.durationMs);
-      // Both null when the film has no resume row (the join found nothing).
-      final positionMs = row.read(resumePoints.positionMs);
-      final resumeDurationMs = row.read(resumePoints.durationMs);
-      marks.add(
-        LobbyCard(
-          id: row.read(mediaFiles.id)!,
-          locator: row.read(mediaFiles.locator)!,
-          displayName: row.read(mediaFiles.displayName)!,
-          durationMs: durationMs,
-          hash: hash == null ? null : MovieHash(hash),
-          resumeFraction: _resumeFraction(positionMs, resumeDurationMs, durationMs),
-          resumePositionMs: positionMs,
-          finished:
-              positionMs != null &&
-              resumeDurationMs != null &&
-              isFinished(positionMs, resumeDurationMs),
+  Future<List<LobbyCard>> playedMarks() async => [
+    for (final row in await _marksQuery().get()) _mark(row),
+  ];
+
+  /// The same narrow cards for the videos that were marked as watched but never played here:
+  /// they have no play date, so the Home rail ([watchLobby]) leaves them out, and the Library
+  /// asks for them on their own. Nearly always empty.
+  Future<List<LobbyCard>> markedOnly() async => [
+    for (final row in await (_marksQuery()..where(mediaFiles.lastPlayedAt.isNull())).get())
+      _mark(row),
+  ];
+
+  JoinedSelectStatement<HasResultSet, dynamic> _marksQuery() =>
+      selectOnly(mediaFiles).join([
+        leftOuterJoin(
+          resumePoints,
+          resumePoints.moviehash.equalsExp(mediaFiles.moviehash),
+          useColumns: false,
         ),
-      );
-    }
-    return marks;
+      ])..addColumns([
+        mediaFiles.id,
+        mediaFiles.locator,
+        mediaFiles.displayName,
+        mediaFiles.moviehash,
+        mediaFiles.durationMs,
+        resumePoints.positionMs,
+        resumePoints.durationMs,
+      ]);
+
+  LobbyCard _mark(TypedResult row) {
+    final hash = row.read(mediaFiles.moviehash);
+    final durationMs = row.read(mediaFiles.durationMs);
+    // Both null when the film has no resume row (the join found nothing).
+    final positionMs = row.read(resumePoints.positionMs);
+    final resumeDurationMs = row.read(resumePoints.durationMs);
+    return LobbyCard(
+      id: row.read(mediaFiles.id)!,
+      locator: row.read(mediaFiles.locator)!,
+      displayName: row.read(mediaFiles.displayName)!,
+      durationMs: durationMs,
+      hash: hash == null ? null : MovieHash(hash),
+      resumeFraction: _resumeFraction(positionMs, resumeDurationMs, durationMs),
+      resumePositionMs: positionMs,
+      finished:
+          positionMs != null &&
+          resumeDurationMs != null &&
+          isFinished(positionMs, resumeDurationMs),
+    );
   }
 
   Future<MediaRow?> latestPlayed() =>
       (select(mediaFiles)
+            ..where((t) => t.lastPlayedAt.isNotNull())
             ..orderBy([(t) => OrderingTerm.desc(t.lastPlayedAt)])
             ..limit(1))
           .getSingleOrNull();
+
+  // ───────────────────────────── marked by hand ─────────────────────────────
+
+  /// Marks each of [marks] as watched without playing it: a resume row at the very end, and a
+  /// media row for a file the history has never seen (with no play date: it is not "recently
+  /// played"). ONE transaction, so marking a folder of fifty is one write and one change for
+  /// whoever watches the history. Returns what it changed, for [undoMarks].
+  Future<MarkUndo> markWatched(List<WatchedMark> marks) async {
+    final added = <int>[];
+    final changed = <MediaRow>[];
+    final before = <String, ResumeRow?>{};
+    if (marks.isEmpty) return const MarkUndo();
+    await transaction(() async {
+      final now = clock.now();
+      for (final m in marks) {
+        final row = await (select(
+          mediaFiles,
+        )..where((t) => t.locator.equals(m.locator))).getSingleOrNull();
+        if (row == null) {
+          // A new row even when the same film is known at another path: two copies in the
+          // library are two videos there, and each gets its tick (the resume row is shared).
+          added.add(
+            await into(mediaFiles).insert(
+              MediaFilesCompanion.insert(
+                locator: m.locator,
+                displayName: m.displayName,
+                sizeBytes: m.sizeBytes,
+                moviehash: Value(m.hash.value),
+                origin: Value(m.origin),
+                durationMs: Value(m.durationMs),
+                addedAt: now,
+              ),
+            ),
+          );
+        } else if (row.moviehash != m.hash.value) {
+          // Played before it could be fingerprinted, or replaced by another file since.
+          changed.add(row);
+          await (update(mediaFiles)..where((t) => t.id.equals(row.id))).write(
+            MediaFilesCompanion(moviehash: Value(m.hash.value), sizeBytes: Value(m.sizeBytes)),
+          );
+        }
+        if (before.containsKey(m.hash.value)) continue;
+        final resume = await (select(
+          resumePoints,
+        )..where((t) => t.moviehash.equals(m.hash.value))).getSingleOrNull();
+        before[m.hash.value] = resume;
+        // Position = length is "watched" ([isFinishedAt]); a length nobody knows is 1 ms, and
+        // the real one replaces it the first time the film is played.
+        final known = m.durationMs ?? row?.durationMs ?? resume?.durationMs ?? 0;
+        final length = known > 0 ? known : 1;
+        await into(resumePoints).insertOnConflictUpdate(
+          ResumePointsCompanion.insert(
+            moviehash: m.hash.value,
+            positionMs: length,
+            durationMs: length,
+            at: now,
+          ),
+        );
+      }
+    });
+    return MarkUndo(addedMedia: added, changedMedia: changed, resumeBefore: before);
+  }
+
+  /// Marks the films of [mediaIds] as not watched: their resume rows go (watched or part-way
+  /// alike), and so does the media row of one that was only ever marked, never played, so it
+  /// reads as untouched again. One transaction; returns what it changed, for [undoMarks].
+  Future<MarkUndo> markUnwatched(List<int> mediaIds) async {
+    final removed = <MediaRow>[];
+    final before = <String, ResumeRow?>{};
+    if (mediaIds.isEmpty) return const MarkUndo();
+    await transaction(() async {
+      for (final id in mediaIds) {
+        final row = await (select(mediaFiles)..where((t) => t.id.equals(id))).getSingleOrNull();
+        final hash = row?.moviehash;
+        if (row == null || hash == null) continue;
+        if (!before.containsKey(hash)) {
+          final resume = await (select(
+            resumePoints,
+          )..where((t) => t.moviehash.equals(hash))).getSingleOrNull();
+          if (resume == null && row.lastPlayedAt != null) continue; // nothing to take back
+          before[hash] = resume;
+          await (delete(resumePoints)..where((t) => t.moviehash.equals(hash))).go();
+        }
+        if (row.lastPlayedAt == null) {
+          removed.add(row);
+          await (delete(mediaFiles)..where((t) => t.id.equals(id))).go();
+        }
+      }
+    });
+    return MarkUndo(removedMedia: removed, resumeBefore: before);
+  }
+
+  /// Puts back what [markWatched] or [markUnwatched] changed. One transaction.
+  Future<void> undoMarks(MarkUndo undo) => transaction(() async {
+    for (final id in undo.addedMedia) {
+      await (delete(mediaFiles)..where((t) => t.id.equals(id))).go();
+    }
+    for (final row in undo.changedMedia) {
+      await (update(mediaFiles)..where((t) => t.id.equals(row.id))).write(
+        MediaFilesCompanion(moviehash: Value(row.moviehash), sizeBytes: Value(row.sizeBytes)),
+      );
+    }
+    for (final row in undo.removedMedia) {
+      // Played in the meantime: the row that is there now is the truer one.
+      await into(mediaFiles).insert(row, mode: InsertMode.insertOrIgnore);
+    }
+    for (final MapEntry(key: hash, value: resume) in undo.resumeBefore.entries) {
+      if (resume == null) {
+        await (delete(resumePoints)..where((t) => t.moviehash.equals(hash))).go();
+      } else {
+        await into(resumePoints).insertOnConflictUpdate(resume);
+      }
+    }
+  });
 
   // ───────────────────────────── hash cache ─────────────────────────────
 
@@ -356,6 +530,15 @@ class MarqueeDatabase extends _$MarqueeDatabase {
   Future<void> removeFolder(String locator) =>
       (delete(folders)..where((t) => t.locator.equals(locator))).go();
 
+  /// The folders the viewer put away from the Library's lists (folder paths as the scan
+  /// names them), in the order they were hidden. Their videos still play.
+  Future<List<String>> hiddenFolders() async {
+    final v = await readState(_hiddenFoldersKey);
+    return v is List ? v.whereType<String>().toList() : const [];
+  }
+
+  Future<void> writeHiddenFolders(List<String> paths) => writeState(_hiddenFoldersKey, paths);
+
   // ───────────────────────────── search cache ─────────────────────────────
 
   Future<String?> cachedSearch(String key) async {
@@ -471,15 +654,16 @@ class MarqueeDatabase extends _$MarqueeDatabase {
             'syncedByHash': h.syncedByHash,
           },
       ],
-      // What the viewer chose per film (audio track, second subtitle, picture), and the
-      // folders the library scans. Added without a new format id: a reader only looks up the
-      // keys it knows, so an older build skips these two.
+      // What the viewer chose per film (audio track, second subtitle, picture), the folders
+      // the library scans and the ones put away from its lists. Added without a new format
+      // id: a reader only looks up the keys it knows, so an older build skips these.
       'filePrefs': [
         for (final f in await select(filePrefs).get())
           if (_prefsOf(f.prefsJson) case final prefs?)
             {'hash': f.moviehash, 'prefs': prefs, 'at': iso(f.at)},
       ],
       'folders': await libraryFolders(),
+      'hiddenFolders': await hiddenFolders(),
       'settings': (await readSettings()).toJson(),
       'windowBounds': await readState('window_bounds'),
       'seenGateNudge': await readState('seen_gate_nudge'),
@@ -596,6 +780,18 @@ class MarqueeDatabase extends _$MarqueeDatabase {
           if (folder.trim().isEmpty || !have.add(folder.toLowerCase())) continue;
           await addFolder(folder);
         }
+      }
+      // Folders put away on the device the export came from stay put away here. A path this
+      // device does not have matches nothing and costs nothing.
+      final hidden = j['hiddenFolders'];
+      if (hidden is List) {
+        final have = await hiddenFolders();
+        final merged = [
+          ...have,
+          for (final f in hidden.whereType<String>().toSet())
+            if (f.isNotEmpty && !have.contains(f)) f,
+        ];
+        if (merged.length != have.length) await writeHiddenFolders(merged);
       }
       final settings = j['settings'];
       if (settings is Map<String, Object?>) {

@@ -8,7 +8,8 @@
 //
 // Videos that were never played get their frame from the device library instead (the system's
 // thumbnail on Android, a quiet background grab on Windows): one JPEG per file in the app's
-// cache, named by the file's [thumbKey]. See [LibraryThumbsNotifier].
+// cache, named by the file's [thumbKey]. See [LibraryThumbsNotifier]. Frames made before 2.3
+// (smaller, under [legacyThumbKey]) are drawn until the new one exists: [LibraryThumbs.frameKey].
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
@@ -18,11 +19,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
-import '../engine/library.dart' show thumbFailExpired;
+import '../engine/library.dart' show LibraryItem, legacyThumbKey, thumbFailExpired, thumbKey;
 
-/// Frames are decoded this wide (physical pixels): sharp on a 300 px card at 2x and on the
-/// dimmed hero backdrop, a fraction of the memory and decode time of a full frame.
+/// A card's frame is decoded at most this wide (physical pixels): sharp on a 300 px card at
+/// 2x, a fraction of the memory and decode time of a full frame.
 const int kThumbnailDecodeWidth = 640;
+
+/// Home's main picture fills the window: it alone is decoded up to this wide.
+const int kHeroDecodeWidth = 1920;
 
 /// The folder that holds every thumbnail. Overridden in tests.
 final thumbnailDirProvider = FutureProvider<Directory>((ref) async {
@@ -60,17 +64,30 @@ final thumbnailIndexProvider = Provider<Set<int>>((ref) {
 
 /// The widths a frame is ever decoded at (physical pixels). A few fixed steps, not any width:
 /// the image cache keeps one decoded copy per width, and a replaced frame has to be thrown
-/// out at every one of them ([_evict]).
-const List<int> kThumbnailDecodeWidths = [160, 240, 320, 400, 480, kThumbnailDecodeWidth];
+/// out at every one of them ([_evict]). The last two are for Home's main picture only.
+const List<int> kThumbnailDecodeWidths = [
+  160,
+  240,
+  320,
+  400,
+  480,
+  kThumbnailDecodeWidth,
+  1280,
+  kHeroDecodeWidth,
+];
 
 /// The step a picture drawn [width] physical pixels wide is decoded at: the first one that
-/// is at least as wide (so it is never drawn blurred), and never more than
-/// [kThumbnailDecodeWidth].
-int thumbnailDecodeWidth(num width) {
+/// is at least as wide (so it is never drawn blurred), and never more than [max]. Cards stop
+/// at [kThumbnailDecodeWidth]: a rail of them decoded any wider would cost several times the
+/// memory for a difference nobody sees. Home's main picture passes [kHeroDecodeWidth].
+int thumbnailDecodeWidth(num width, {int max = kThumbnailDecodeWidth}) {
+  var widest = kThumbnailDecodeWidths.first;
   for (final step in kThumbnailDecodeWidths) {
+    if (step > max) break;
+    widest = step;
     if (step >= width) return step;
   }
-  return kThumbnailDecodeWidth;
+  return widest;
 }
 
 /// The image a card draws for [file]: decoded at [kThumbnailDecodeWidth], never full size.
@@ -78,14 +95,21 @@ int thumbnailDecodeWidth(num width) {
 /// A small picture passes the [width] it is drawn at, in PHYSICAL pixels (logical width times
 /// the device pixel ratio): a 128 px list row on a 3x phone is decoded 400 wide instead of 640
 /// and takes well under half the memory, a 2x row a quarter. Without it (or with anything
-/// that is not a real width) the full [kThumbnailDecodeWidth] is used, as before.
-ImageProvider thumbnailImage(File file, {double? width}) => ResizeImage(
-  FileImage(file),
-  width: width == null || !width.isFinite || width <= 0
-      ? kThumbnailDecodeWidth
-      : thumbnailDecodeWidth(width),
-  policy: ResizeImagePolicy.fit,
-);
+/// that is not a real width) the full [max] is used. A frame is never decoded wider than it
+/// is: a 640 px library frame asked for at 1280 stays 640.
+ImageProvider thumbnailImage(File file, {double? width, int max = kThumbnailDecodeWidth}) =>
+    ResizeImage(
+      FileImage(file),
+      width: width == null || !width.isFinite || width <= 0
+          ? thumbnailDecodeWidth(max, max: max)
+          : thumbnailDecodeWidth(width, max: max),
+      policy: ResizeImagePolicy.fit,
+    );
+
+/// Home's main picture: [file] decoded for a picture drawn [width] PHYSICAL pixels wide, up
+/// to [kHeroDecodeWidth] (a card's 640 px would be stretched three times over on a desktop).
+ImageProvider heroImage(File file, double width) =>
+    thumbnailImage(file, width: width, max: kHeroDecodeWidth);
 
 /// Forgets every decoded copy of [f]: the file itself and each width it may have been
 /// decoded at.
@@ -163,6 +187,18 @@ class LibraryThumbs {
   bool has(String key) => _ready.contains(key);
   bool failed(String key) => _failed.contains(key);
 
+  /// The key of the frame to DRAW for [item] (see [libraryThumbPath]): its own, or the one
+  /// made before 2.3 while the new one is still to come. Null when there is neither.
+  ///
+  /// A card that draws the older frame still asks the queue for the new one ([wants] of its
+  /// [thumbKey] is true): it is made after every card that has no picture at all.
+  String? frameKey(LibraryItem item) {
+    final key = thumbKey(item);
+    if (_ready.contains(key)) return key;
+    final old = legacyThumbKey(item);
+    return _ready.contains(old) ? old : null;
+  }
+
   /// Nothing to show and nothing known against trying.
   bool wants(String key) => loaded && !_ready.contains(key) && !_failed.contains(key);
 }
@@ -224,6 +260,20 @@ class LibraryThumbsNotifier extends Notifier<LibraryThumbs> {
     _failed.remove(key);
     _ready.add(key);
     _publish();
+  }
+
+  /// The frame under [oldKey] (a [legacyThumbKey]) has been replaced by a new one: delete it.
+  /// Call after [markReady] of the new key, so no card is left drawing a file that has gone.
+  Future<void> dropOld(String oldKey) async {
+    if (!_ready.remove(oldKey)) return;
+    try {
+      final dir = await ref.read(libraryThumbDirProvider.future);
+      final f = File(libraryThumbPath(dir, oldKey));
+      await _evict(f);
+      if (await f.exists()) await f.delete();
+    } on Object {
+      // Best effort: [prune] takes it later.
+    }
   }
 
   /// [key]'s file gave no frame: remember it, here and on disk.

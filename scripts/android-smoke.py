@@ -16,6 +16,7 @@ app's own word:
   5. "next" from the dark screen opens the second film, and when that short film ends the
      third starts by itself: both films are opened while nothing is on screen
   6. back in the app nothing has crashed, and closing the film removes the controls
+  7. the app's own timing marks: tap to play and back to Home stay inside their limits
 
 Exit 0 when every step held; 1 with the step that did not. Evidence (logcat, dumps, a
 screenshot) is written either way.
@@ -143,6 +144,72 @@ def film_id():
         return None
     found = re.search(rf"_id=(\d+), _display_name={re.escape(FILMS[0])}", rows)
     return found.group(1) if found else None
+
+
+def marks():
+    """The app's own timing marks from logcat: [(name, ms since the process started)]. A new
+    process starts its clock again, so a mark smaller than the one before begins a new run."""
+    log = adb("logcat", "-d", "-s", "flutter", check=False)
+    return [(m.group(1), int(m.group(2))) for m in re.finditer(r"MARQUEE_MARK (\w+) (\d+)", log)]
+
+
+def spans(found, start, end):
+    """Milliseconds from each `start` mark to the first `end` after it, within one process."""
+    out = []
+    for i, (name, at) in enumerate(found):
+        if name != start:
+            continue
+        for later, when in found[i + 1 :]:
+            if when < at:
+                break  # the process restarted
+            if later == start:
+                break
+            if later == end:
+                out.append(when - at)
+                break
+    return out
+
+
+# Tap to "play" on the emulator's own clock. Measured at 54–67 ms for a warm open; a film that
+# waits for anything it should not (the network, a timer, a fade) blows through this.
+OPEN_TO_PLAY_LIMIT_MS = 400
+CLOSE_TO_HOME_LIMIT_MS = 600
+
+
+def check_marks(out):
+    found = marks()
+    opens = spans(found, "openTap", "play")
+    lines = [f"{name} {at}" for name, at in found]
+    lines.append("")
+    lines.append(f"openTap -> play (ms): {opens}")
+    for a, b in (
+        ("main", "firstFrame"),
+        ("main", "homeReady"),
+        ("openTap", "room"),
+        ("openTap", "fileLoaded"),
+        ("openTap", "firstPicture"),
+        ("seekIssued", "seekLanded"),
+        ("closeTap", "lobbyFrame"),
+    ):
+        lines.append(f"{a} -> {b} (ms): {spans(found, a, b)}")
+    with open(os.path.join(out, "marks.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n".join("   " + line for line in lines[-8:]), flush=True)
+    if not found:
+        raise Failed("the app logged no timing marks (MARQUEE_MARK) at all")
+    if not opens:
+        raise Failed("no film was timed from the tap to play")
+    # The first open of a process also loads libmpv; every later one is the path people feel.
+    warm = sorted(opens)[: max(1, len(opens) - 1)]
+    if warm[-1] > OPEN_TO_PLAY_LIMIT_MS:
+        raise Failed(
+            f"a film took {warm[-1]} ms from the tap to play (limit {OPEN_TO_PLAY_LIMIT_MS} ms): "
+            f"{opens}"
+        )
+    back = spans(found, "closeTap", "lobbyFrame")
+    if back and min(back) > CLOSE_TO_HOME_LIMIT_MS:
+        raise Failed(f"Home took {min(back)} ms to come back (limit {CLOSE_TO_HOME_LIMIT_MS} ms)")
+    print(f"   ok: tap to play {opens} ms, back to Home {back} ms", flush=True)
 
 
 def collect(out):
@@ -304,6 +371,9 @@ def run(apk, film, short_film, out):
         lambda: "PlaybackService" not in shell(f"dumpsys activity services {PKG}", check=False),
         20,
     )
+
+    step("how long things took, by the app's own marks")
+    check_marks(out)
 
 
 def main():

@@ -37,8 +37,9 @@ import java.util.concurrent.Executors
 /**
  * `marquee/content` — lets Dart hash and name a video it only has a content:// (or file://) URI
  * for: the "Open with" / share-sheet file. Every read is positional and bounded, so the moviehash
- * (two 64 KiB chunks) never streams the whole film. IO runs on one background thread; results are
- * posted back on the main looper, as MethodChannel requires.
+ * (two 64 KiB chunks) never streams the whole film. IO runs on background threads (thumbnails on
+ * a small pool of their own); results are posted back on the main looper, as MethodChannel
+ * requires.
  *
  *   initialUri                          -> String?  (the launching URI, then cleared)
  *   stat  {uri}                         -> {name: String, size: Long}   (size -1 if unknown)
@@ -76,6 +77,15 @@ class ContentChannel(
 
     /** `stat` and `read` only: opening a film never queues behind a library scan or a thumbnail. */
     private val quick: ExecutorService = Executors.newSingleThreadExecutor()
+
+    /**
+     * `videoThumbnail` only: a screen of cards asks for several frames at once, and none of them
+     * should wait behind a library scan (which keeps `io`). Never more than four at a time: each
+     * holds a decoded bitmap until its JPEG is written.
+     */
+    private val thumbs: ExecutorService = Executors.newFixedThreadPool(
+        minOf(4, Runtime.getRuntime().availableProcessors() - 1).coerceAtLeast(2),
+    )
     private val main = Handler(Looper.getMainLooper())
 
     /** Set by MainActivity: the picker needs an Activity to start from. */
@@ -120,6 +130,7 @@ class ContentChannel(
         activity = null
         io.shutdown()
         quick.shutdown()
+        thumbs.shutdown()
     }
 
     private fun pickVideo(result: MethodChannel.Result) {
@@ -209,7 +220,7 @@ class ContentChannel(
                 val uri = call.argument<String>("uri")
                     ?: return result.error("bad-args", "videoThumbnail needs a uri", null)
                 val width = (call.argument<Number>("width")?.toInt() ?: 320).coerceIn(64, 1024)
-                background(result) { videoThumbnail(Uri.parse(uri), width) }
+                background(result, thumbs) { videoThumbnail(Uri.parse(uri), width) }
             }
             "shareVideo" -> {
                 val uri = call.argument<String>("uri")

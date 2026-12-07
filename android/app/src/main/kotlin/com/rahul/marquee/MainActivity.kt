@@ -11,6 +11,7 @@ class MainActivity : FlutterActivity() {
     private var content: ContentChannel? = null
     private var pip: PipChannel? = null
     private var media: MediaChannel? = null
+    private var screen: DisplayChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -21,6 +22,7 @@ class MainActivity : FlutterActivity() {
         }
         pip = PipChannel(this, messenger)
         media = MediaChannel(applicationContext, messenger)
+        screen = DisplayChannel(this, messenger)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -72,9 +74,11 @@ class MainActivity : FlutterActivity() {
         // The engine dies with this activity: the lock-screen controls and the playback service
         // go with it, or they would point at a film nothing can play.
         media?.dispose()
+        screen?.dispose()
         content = null
         pip = null
         media = null
+        screen = null
         super.onDestroy()
         if (orphaned) android.os.Process.killProcess(android.os.Process.myPid())
     }

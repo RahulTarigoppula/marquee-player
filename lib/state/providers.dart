@@ -1,12 +1,15 @@
 // Riverpod providers (§5.4). Widgets watch these; only these touch lib/api and lib/db.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io' show Platform;
+import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../api/opensubtitles.dart';
 import '../db/database.dart';
+import '../engine/first_run.dart';
 import '../engine/models/models.dart';
 import '../engine/sentences.dart';
 import '../engine/tickets.dart';
@@ -29,9 +32,32 @@ final openSubtitlesProvider = Provider<OpenSubtitlesClient>((ref) {
 
 // ───────────────────────────── settings ─────────────────────────────
 
+/// The languages the device is set to, best first, as tags (`hi-IN`). Read once, on the
+/// device: nothing is sent anywhere.
+final deviceLanguagesProvider = Provider<List<String>>(
+  (ref) => [for (final l in PlatformDispatcher.instance.locales) l.toLanguageTag()],
+);
+
 class SettingsNotifier extends AsyncNotifier<Settings> {
   @override
-  Future<Settings> build() => ref.read(databaseProvider).readSettings();
+  Future<Settings> build() async {
+    final db = ref.read(databaseProvider);
+    // Nothing stored yet is a new install: it starts in the device's language, and the choice
+    // is saved at once so it never changes behind the person's back (a later change of the
+    // phone's language leaves it alone, as it leaves an existing install alone).
+    // One read answers both questions ("is there one?" and "what is it?"): this is on the
+    // way to the first frame.
+    final stored = await db.readStateText('settings');
+    if (stored != null) {
+      final json = jsonDecode(stored);
+      return json is Map<String, Object?> ? Settings.fromJson(json) : const Settings();
+    }
+    final first = const Settings().copyWith(
+      languages: firstRunLanguages(ref.read(deviceLanguagesProvider)),
+    );
+    await db.writeSettings(first);
+    return first;
+  }
 
   Future<void> save(Settings s) async {
     state = AsyncData(s);
@@ -39,8 +65,17 @@ class SettingsNotifier extends AsyncNotifier<Settings> {
   }
 
   Future<void> edit(Settings Function(Settings) f) async {
-    final cur = state.value ?? const Settings();
-    await save(f(cur));
+    await save(f(state.value ?? await _stored()));
+  }
+
+  /// What [build] is still reading: a change made before the stored settings arrive is made
+  /// to them, not to a fresh set of defaults that would then replace them.
+  Future<Settings> _stored() async {
+    try {
+      return await future;
+    } on Object {
+      return const Settings();
+    }
   }
 }
 

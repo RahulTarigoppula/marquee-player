@@ -147,6 +147,23 @@ List<String> _naturalOrder(List<String> names) {
   );
 }
 
+/// The videos either side of [current] in a list the viewer handed over (several files
+/// dropped or opened at once, or a folder's videos), in the list's own order, and its first
+/// (null when [current] is that one, or the only one). All null when [current] is not in the
+/// list. The same shape as [folderOrder], which this replaces while such a list is playing.
+({String? previous, String? next, String? first}) queueOrder(List<String> queue, String current) {
+  final i = queue.indexOf(current);
+  if (i < 0) return (previous: null, next: null, first: null);
+  return (
+    previous: i > 0 ? queue[i - 1] : null,
+    next: i < queue.length - 1 ? queue[i + 1] : null,
+    first: i > 0 ? queue.first : null,
+  );
+}
+
+/// [names] in natural order, as a new list ("Episode 2" before "Episode 10").
+List<String> naturalOrder(Iterable<String> names) => _naturalOrder(names.toList());
+
 // ───────────────────────────── speed, fit, sleep ─────────────────────────────
 
 const List<double> kSpeeds = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -357,6 +374,27 @@ bool seekPreviewAllowed({
   required bool remote,
   required bool contentUri,
 }) => enabled && desktop && !remote && !contentUri;
+
+// ───────────────────────────── when a film closes ─────────────────────────────
+
+/// Past this much of a film the picture is the closing credits: the worst frame there is for
+/// a Home card.
+const double kCreditsFrom = 0.95;
+
+/// Whether the frame on screen is worth keeping as the film's Home picture when it closes.
+/// Not when another film is about to take its place ([replaced]): encoding a full-size JPEG
+/// would hold the next film back, and the frame taken earlier in the film stays. Not in the
+/// credits, and not in the first seconds (a logo, or black). An unknown length (a live
+/// stream that was recorded) only has the first-seconds rule.
+bool closingFrameWanted({
+  required bool replaced,
+  required Duration position,
+  required Duration duration,
+}) {
+  if (replaced || position < const Duration(seconds: 5)) return false;
+  if (duration <= Duration.zero) return true;
+  return position.inMilliseconds < duration.inMilliseconds * kCreditsFrom;
+}
 
 // ───────────────────────────── when a film ends ─────────────────────────────
 
@@ -579,6 +617,8 @@ const List<String> kDetailProperties = [
   'video-params/w',
   'video-params/h',
   'video-params/pixelformat',
+  'osd-width',
+  'osd-height',
   'container-fps',
   'estimated-vf-fps',
   'video-bitrate',
@@ -639,6 +679,12 @@ List<({String label, String value})> videoDetailLines(Map<String, String> raw) {
     if (w != null && h != null) '${w.round()}×${h.round()}',
     text('video-params/pixelformat'),
   ]);
+  // The size mpv draws the picture at: the window's own pixels where it scales the film
+  // itself, the film's size where the screen does the scaling.
+  final ow = number('osd-width'), oh = number('osd-height');
+  row('Shown at', [
+    if (ow != null && oh != null && ow > 0 && oh > 0) '${ow.round()}×${oh.round()}',
+  ]);
   final fps = number('container-fps'), shown = number('estimated-vf-fps');
   row('Frame rate', [
     if (fps != null && fps > 0) '${_fps(fps)} fps',
@@ -658,7 +704,12 @@ List<({String label, String value})> videoDetailLines(Map<String, String> raw) {
   ]);
   final gamma = text('video-params/gamma');
   final hdr = gamma == 'pq' || gamma == 'hlg';
-  row('Colour', [text('video-params/primaries'), if (gamma != null) hdr ? '$gamma (HDR)' : gamma]);
+  // Every screen Marquee draws on is an 8-bit one: an HDR film is tone-mapped down to it,
+  // and the line says so rather than promise a picture the viewer is not getting.
+  row('Colour', [
+    text('video-params/primaries'),
+    if (gamma != null) hdr ? '$gamma (HDR, shown as SDR)' : gamma,
+  ]);
   final channels = number('audio-params/channel-count');
   final rate = number('audio-params/samplerate');
   row('Audio', [

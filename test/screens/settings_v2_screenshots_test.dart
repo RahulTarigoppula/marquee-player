@@ -1,9 +1,7 @@
-// Screenshots of the v2 Settings: the new preferences in Subtitles and Playback, and About
-// with every answer the update check can give. Tagged `screenshot` (see screenshots_test.dart).
+// Screenshots of the v2 Settings: the new preferences in Subtitles and Playback, About with
+// every answer the update check can give, and (2.3) the picture rows, the full list of
+// languages and the hidden folders. Tagged `screenshot` (see screenshots_test.dart).
 // The update notifier is faked: nothing here may reach GitHub.
-//
-// The Library section is not shot here: its folders card (lib/ui/lobby/library_folders.dart)
-// reads the device library, which needs that feature's own fakes.
 @Tags(['screenshot'])
 library;
 
@@ -11,6 +9,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:marquee/engine/models/settings.dart';
+import 'package:marquee/state/library.dart';
 import 'package:marquee/state/updates.dart';
 import 'package:marquee/ui/ticket_office/ticket_office_screen.dart';
 
@@ -136,6 +135,125 @@ void main() {
       );
     });
   }
+
+  // ── 2.3: the picture rows, every language, hidden folders, and the cards by day ──
+
+  for (final (device, size, platform) in _devices) {
+    testWidgets('settings v2, playback, picture quality and the screen, $device', (t) async {
+      await shoot(
+        t,
+        'settings_v2_playback_picture_$device',
+        const TicketOfficeScreen(initialSection: SettingsSection.playback),
+        size: size,
+        platform: platform,
+        overrides: screenOverrides(),
+        act: (t) => _show(t, 'Picture'),
+      );
+    });
+
+    testWidgets('settings v2, playback, the picture rows by day, $device', (t) async {
+      await shoot(
+        t,
+        'settings_v2_playback_picture_day_$device',
+        const TicketOfficeScreen(initialSection: SettingsSection.playback),
+        size: size,
+        platform: platform,
+        at: kDay,
+        matinee: true,
+        overrides: screenOverrides(
+          settings: const Settings(
+            lobbyTheme: LobbyTheme.matinee,
+            pictureQuality: PictureQuality.best,
+          ),
+        ),
+        act: (t) => _show(t, 'Picture'),
+      );
+    });
+
+    // A phone set to Hindi, Tamil chosen first: the chosen, then the device's, then by name.
+    testWidgets('settings v2, subtitles, every language, $device', (t) async {
+      await shoot(
+        t,
+        'settings_v2_subtitles_languages_$device',
+        const TicketOfficeScreen(initialSection: SettingsSection.subtitles),
+        size: size,
+        platform: platform,
+        overrides: screenOverrides(
+          settings: const Settings(languages: ['ta', 'en']),
+          deviceLanguages: const ['hi-IN', 'en-IN'],
+        ),
+      );
+    });
+
+    testWidgets('settings v2, library, hidden folders, $device', (t) async {
+      final android = platform == TargetPlatform.android;
+      await shoot(
+        t,
+        'settings_v2_library_hidden_$device',
+        const TicketOfficeScreen(initialSection: SettingsSection.library),
+        size: size,
+        platform: platform,
+        overrides: screenOverrides(
+          deviceLibrary: DeviceLibrary(
+            source: android ? LibrarySource.mediaStore : LibrarySource.folders,
+            items: sampleDeviceLibrary(android: android),
+            scanned: true,
+          ),
+          libraryFolders: android ? const [] : const [r'D:\Films', r'D:\Shows'],
+          extra: [
+            hiddenFolderPathsProvider.overrideWithValue(
+              android
+                  ? const ['Movies/Severance', 'Download']
+                  : const [r'D:\Shows\Severance', r'C:\Users\me\Downloads'],
+            ),
+          ],
+        ),
+      );
+    });
+  }
+
+  testWidgets('settings v2, playback by day, the top of the page, desktop', (t) async {
+    await shoot(
+      t,
+      'settings_v2_playback_day_desktop',
+      const TicketOfficeScreen(initialSection: SettingsSection.playback),
+      platform: TargetPlatform.windows,
+      at: kDay,
+      matinee: true,
+      overrides: screenOverrides(settings: const Settings(lobbyTheme: LobbyTheme.matinee)),
+    );
+  });
+
+  testWidgets('settings v2, the list of sections by day, phone', (t) async {
+    await shoot(
+      t,
+      'settings_v2_index_day_phone',
+      const TicketOfficeScreen(),
+      size: kPhone,
+      platform: TargetPlatform.android,
+      at: kDay,
+      matinee: true,
+      overrides: screenOverrides(settings: const Settings(lobbyTheme: LobbyTheme.matinee)),
+    );
+  });
+
+  testWidgets('settings v2, library with hidden folders by day, desktop', (t) async {
+    await shoot(
+      t,
+      'settings_v2_library_hidden_day_desktop',
+      const TicketOfficeScreen(initialSection: SettingsSection.library),
+      platform: TargetPlatform.windows,
+      at: kDay,
+      matinee: true,
+      overrides: screenOverrides(
+        settings: const Settings(lobbyTheme: LobbyTheme.matinee),
+        libraryFolders: const [r'D:\Films', r'D:\Shows'],
+        extra: [
+          hiddenFolderPathsProvider.overrideWithValue(const [r'D:\Shows\Severance']),
+        ],
+      ),
+    );
+  });
 
   testWidgets('settings v2, about, up to date, phone', (t) async {
     await shoot(

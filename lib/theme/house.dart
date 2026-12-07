@@ -27,6 +27,37 @@ class House extends InheritedWidget {
 
   static HousePalette paletteOf(BuildContext context) => of(context).palette;
 
+  // ---- Elevation in this room's light ----
+  // By night a shadow is deep and the screen lights the room. By day the same three steps
+  // are the faint shade of a card on a cream wall (docs/DESIGN.md §6: 0.12 / 0.16 / 0.22 of
+  // the day's ink). A thing that casts a shadow by night casts one by day too: use these
+  // instead of `Tokens.shadowN` wherever Day can be showing.
+
+  /// Rows, chips, and by day every card and thumbnail at rest.
+  List<BoxShadow> get shadow1 => matinee ? _dayShadow1 : Tokens.shadow1;
+
+  /// Cards under the pointer, popovers.
+  List<BoxShadow> get shadow2 => matinee ? _dayShadow2 : Tokens.shadow2;
+
+  /// Sheets and dialogs.
+  List<BoxShadow> get shadow3 => matinee ? _dayShadow3 : Tokens.shadow3;
+
+  /// The ground of a card of content standing on the wall ([HousePalette.bg]). By night a
+  /// wash of `surface`; by day the lighter `bgElevated`, so the card lifts off the cream by
+  /// lightness (a `surface` card on `bg` by day is a slightly dirtier cream with a hairline).
+  /// Text on it meets the same contrast as on `bg`: it is lighter than `bg` by day.
+  Color get cardColor => matinee ? palette.bgElevated : palette.surface.withValues(alpha: 0.6);
+
+  /// The whole dress of such a card (a Settings group, a list card, a section tile): its
+  /// ground, hairline and, by day, its shadow. [lit] is the card under a pointer or a finger.
+  BoxDecoration cardDecoration({double radius = Tokens.radiusLg, bool lit = false}) =>
+      BoxDecoration(
+        color: lit ? (matinee ? palette.bgElevated : palette.surface2) : cardColor,
+        borderRadius: BorderRadius.circular(radius),
+        border: Border.all(color: lit && matinee ? palette.borderStrong : palette.border),
+        boxShadow: matinee ? (lit ? _dayShadow2 : _dayShadow1) : null,
+      );
+
   /// Menus and dialogs are pushed on the app's Navigator, above every room's [House]: wrap
   /// their content with this so they keep the room's light.
   Widget carry(Widget child) => House(
@@ -44,6 +75,11 @@ class House extends InheritedWidget {
       house != old.house ||
       reducedMotion != old.reducedMotion;
 }
+
+// The day's ink (#2A2226) at the three strengths of docs/DESIGN.md §6.
+const _dayShadow1 = [BoxShadow(color: Color(0x1F2A2226), offset: Offset(0, 2), blurRadius: 6)];
+const _dayShadow2 = [BoxShadow(color: Color(0x292A2226), offset: Offset(0, 6), blurRadius: 18)];
+const _dayShadow3 = [BoxShadow(color: Color(0x382A2226), offset: Offset(0, 18), blurRadius: 40)];
 
 abstract final class Txt {
   static TextStyle display(double size, Color color, {FontWeight weight = FontWeight.w900}) =>

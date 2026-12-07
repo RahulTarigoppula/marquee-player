@@ -11,12 +11,14 @@
 //
 // Everything waits in REAL time (libmpv runs on its own threads; fake async would never see it
 // move), with generous timeouts: a hosted runner has no GPU and no sound card.
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -24,6 +26,9 @@ import 'package:integration_test/integration_test.dart';
 import 'package:marquee/app.dart';
 import 'package:marquee/db/database.dart';
 import 'package:marquee/engine/models/models.dart';
+import 'package:marquee/engine/picture.dart';
+import 'package:marquee/engine/picture_quality.dart';
+import 'package:marquee/platform/marks.dart';
 import 'package:marquee/player/engine.dart';
 import 'package:marquee/state/notice.dart';
 import 'package:marquee/state/providers.dart';
@@ -206,6 +211,84 @@ Future<void> _expectPlays(WidgetTester tester, PlayerEngine e) async {
 }
 
 bool _near(Duration a, Duration b, Duration within) => (a - b).abs() <= within;
+
+/// [_until] for a question that has to be put to mpv (a property read is asynchronous).
+Future<void> _untilAsked(
+  WidgetTester tester,
+  String what,
+  Future<bool> Function() ok, {
+  Duration timeout = _wait,
+  FutureOr<String> Function()? state,
+}) async {
+  final sw = Stopwatch()..start();
+  while (!await ok()) {
+    if (sw.elapsed > timeout) {
+      fail(
+        'Timed out after ${timeout.inSeconds} s waiting for $what.\n${await state?.call() ?? ''}',
+      );
+    }
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+}
+
+/// mpv's own `time-pos`, asked now: the frame on screen, never the place the engine shows
+/// while a seek is on its way.
+Future<Duration?> _timePos(PlayerEngine e) async {
+  final s = double.tryParse(await e.property('time-pos') ?? '');
+  return s == null ? null : Duration(microseconds: (s * 1e6).round());
+}
+
+/// Waits until mpv is at [target] (within [within]) with no seek still running.
+Future<void> _landsAt(
+  WidgetTester tester,
+  PlayerEngine e,
+  Duration target, {
+  Duration within = const Duration(milliseconds: 150),
+}) => _untilAsked(
+  tester,
+  'mpv to land within ${within.inMilliseconds} ms of $target',
+  () async {
+    final at = await _timePos(e);
+    return at != null && _near(at, target, within) && await e.property('seeking') != 'yes';
+  },
+  state: () async =>
+      'time-pos=${await _timePos(e)} seeking=${await e.property('seeking')} '
+      '${_tell(e)}',
+);
+
+bool _sameValue(String? a, String b) {
+  if (a == b) return true;
+  final x = double.tryParse(a ?? ''), y = double.tryParse(b);
+  return x != null && y != null && (x - y).abs() < 1e-6;
+}
+
+/// Expects mpv to hold every option in [options]. An option this libmpv refuses when it is
+/// set directly is a NOTE, not a failure: the engine skips those by design, and which ones a
+/// build knows is not this test's to decide.
+Future<void> _expectOptions(PlayerEngine e, String what, Map<String, String> options) async {
+  final native = e.player.platform as NativePlayer;
+  for (final MapEntry(key: name, :value) in options.entries) {
+    final got = await e.property(name);
+    if (_sameValue(got, value)) continue;
+    await native.setProperty(name, value);
+    if (!_sameValue(await e.property(name), value)) {
+      _note('this libmpv does not take $name=$value (it reads "$got"): skipped.');
+      continue;
+    }
+    fail('$what: mpv takes $name=$value, but the engine left it at "$got".');
+  }
+}
+
+/// Milliseconds from the first [from] at or after index [since] to the first [to] after it.
+int? _spanSince(int since, Mark from, Mark to) {
+  final marks = marksSoFar.skip(since).toList();
+  final start = marks.indexWhere((m) => m.mark == from);
+  if (start < 0) return null;
+  for (final m in marks.skip(start + 1)) {
+    if (m.mark == to) return m.ms - marks[start].ms;
+  }
+  return null;
+}
 
 /// Refuses every HTTP request made through dart:io (package:http included) and remembers it.
 class _NoNetwork extends HttpOverrides {
@@ -511,6 +594,336 @@ void main() {
         await _expectPlays(tester, e);
         await _until(tester, 'the picture size', () => e.snapshot.width > 0, state: () => _tell(e));
         expect((e.snapshot.width, e.snapshot.height), (640, 360), reason: _tell(e));
+      });
+    }, timeout: _perTest);
+
+    // ── 2.3: the controls answer at once, jumps go by keyframe, the picture is drawn at the
+    //    size it is shown. Everything below asserts on mpv's properties and on timing marks,
+    //    never on pixels: the runner renders in software. ──
+
+    // The 60 s film when it is there (a keyframe every 2 s); the 12 s one has one a second.
+    final hasLongFilm = File(long).existsSync();
+    final seekFilm = hasLongFilm ? long : mkv;
+
+    testWidgets('a run of jumps shows its target at once and lands on it exactly', (tester) async {
+      await _withEngine(tester, 'seek-plan', seekFilm, (e) async {
+        expect(marksSoFar.any((m) => m.mark == Mark.fileLoaded), isTrue, reason: 'no load mark');
+        final step = Duration(seconds: hasLongFilm ? 5 : 1);
+        final begin = Duration(milliseconds: hasLongFilm ? 10500 : 1500);
+
+        // Paused: one frame is on screen, so it must be the exact one.
+        final shown = <Duration>[];
+        final states = e.states.listen((s) => shown.add(s.position));
+        final sought = e.seekTo(begin);
+        expect(e.snapshot.position, begin, reason: 'the clock waits for mpv');
+        await sought;
+        await tester.pump();
+        expect(shown, contains(begin), reason: 'no snapshot went out with the new place');
+        await _landsAt(tester, e, begin);
+        await _until(
+          tester,
+          'the engine to show mpv\'s own position again',
+          () => e.snapshot.position == e.player.state.position,
+          state: () => _tell(e),
+        );
+
+        final from = e.snapshot.position;
+        final target = from + step * 5;
+        final since = marksSoFar.length;
+        for (var i = 1; i <= 5; i++) {
+          unawaited(e.seekBy(step));
+          expect(e.snapshot.position, from + step * i, reason: 'jump $i did not add up at once');
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+        await _landsAt(tester, e, target);
+        await _until(
+          tester,
+          'media_kit to report the landing',
+          () => _near(e.player.state.position, target, const Duration(milliseconds: 150)),
+          state: () => _tell(e),
+        );
+        expect(e.snapshot.playing, isFalse, reason: 'a jump must not start a paused film');
+        final marks = marksSoFar.skip(since).map((m) => m.mark).toList();
+        expect(marks, contains(Mark.seekIssued));
+        expect(marks, contains(Mark.seekLanded));
+        _say('paused run of five: marks ${marks.map((m) => m.name).join(' ')}');
+        await states.cancel();
+
+        // Playing: the time from the jump to the first new picture.
+        await e.play();
+        await _until(tester, 'playback', () => e.snapshot.playing, state: () => _tell(e));
+        await tester.pump(const Duration(milliseconds: 600));
+        final playingSince = marksSoFar.length;
+        final sw = Stopwatch()..start();
+        int? positionMs;
+        final ticks = e.player.stream.position.listen((_) => positionMs ??= sw.elapsedMilliseconds);
+        final before = e.player.state.position;
+        unawaited(e.seekBy(step));
+        expect(e.snapshot.position, before + step);
+        await _until(
+          tester,
+          'the jump to land while playing',
+          () => _spanSince(playingSince, Mark.seekIssued, Mark.seekLanded) != null,
+          state: () => _tell(e),
+        );
+        await ticks.cancel();
+        final pictureMs = _spanSince(playingSince, Mark.seekIssued, Mark.seekLanded)!;
+        _say(
+          'seekBy while playing: position moved after $positionMs ms, picture after $pictureMs ms',
+        );
+        if (pictureMs > 150) {
+          _note('a jump took $pictureMs ms to its first picture on this runner (budget 150 ms).');
+        }
+        expect(pictureMs, lessThan(3000), reason: 'a keyframe seek on a 360p film took seconds');
+        await _until(
+          tester,
+          'playback to carry on from the target',
+          () => e.player.state.position > before + step && e.snapshot.playing,
+          state: () => _tell(e),
+        );
+        await e.pause();
+      });
+    }, timeout: _perTest);
+
+    testWidgets('the picture follows a drag, and the film stays paused', (tester) async {
+      await _withEngine(tester, 'scrub', seekFilm, (e) async {
+        final unit = hasLongFilm ? 10 : 2;
+        final since = marksSoFar.length;
+        final seen = <Duration>{};
+        for (var i = 1; i <= 5; i++) {
+          final target = Duration(milliseconds: i * unit * 1000 + 700);
+          await e.scrubTo(target);
+          await tester.pump(const Duration(milliseconds: 150));
+          await _untilAsked(
+            tester,
+            'the keyframe for $target',
+            () async => await e.property('seeking') != 'yes',
+            state: () => _tell(e),
+          );
+          final at = await _timePos(e);
+          if (at == null) fail('mpv reported no position while scrubbing. ${_tell(e)}');
+          expect(at, lessThanOrEqualTo(target), reason: 'a keyframe seek lands before its target');
+          expect(target - at, lessThan(const Duration(seconds: 3)), reason: 'scrubbed to $target');
+          seen.add(at);
+        }
+        expect(seen.length, greaterThanOrEqualTo(4), reason: 'the picture did not follow: $seen');
+        expect(e.snapshot.playing, isFalse, reason: 'scrubbing must not start the film');
+        expect(
+          marksSoFar.skip(since).where((m) => m.mark == Mark.seekIssued),
+          isEmpty,
+          reason: 'a drag must not fill the log with marks',
+        );
+        // Letting go is the caller's exact seek.
+        final end = Duration(milliseconds: 3 * unit * 1000 + 300);
+        await e.seekTo(end);
+        await _landsAt(tester, e, end);
+      });
+    }, timeout: _perTest);
+
+    testWidgets('draws at the size asked for, and takes it back from media_kit', (tester) async {
+      if (!Platform.isWindows) {
+        markTestSkipped('The output size is only set on Windows.');
+        return;
+      }
+      await _withEngine(tester, 'output-size', seekFilm, (e) async {
+        // The texture only changes size when mpv draws a frame: keep them coming.
+        await e.setLoopFile(true);
+        await _expectPlays(tester, e);
+        Size? texture() => e.controller.rect.value?.size;
+        Future<int?> osd(String side) async => int.tryParse(await e.property('osd-$side') ?? '');
+        await _until(
+          tester,
+          'the first picture',
+          () => (texture()?.width ?? 0) > 1,
+          state: () => 'texture=${texture()} ${_tell(e)}',
+        );
+        // media_kit starts at the film's own size.
+        final own = texture()!;
+        final ownWidth = own.width.round(), ownHeight = own.height.round();
+        _say('the film\'s own size: $ownWidth x $ownHeight');
+        expect(marksSoFar.any((m) => m.mark == Mark.firstPicture), isTrue);
+
+        Future<void> expectDrawnAt(int width, int height) async {
+          await _until(
+            tester,
+            'the texture to be $width x $height',
+            () => texture() == Size(width.toDouble(), height.toDouble()),
+            state: () => 'texture=${texture()} ${_tell(e)}',
+          );
+          // The texture is what Flutter is handed; `osd-width` is mpv saying what it drew
+          // into. A build may report nothing there, so a disagreement is a NOTE for a human.
+          final asked = Stopwatch()..start();
+          while (asked.elapsed < const Duration(seconds: 5)) {
+            if (await osd('width') == width && await osd('height') == height) return;
+            await tester.pump(const Duration(milliseconds: 50));
+          }
+          _note(
+            'the texture is $width x $height but mpv reports osd-width x osd-height = '
+            '${await osd('width')} x ${await osd('height')}.',
+          );
+        }
+
+        await e.setOutputSize(1280, 720);
+        await expectDrawnAt(1280, 720);
+
+        // A window being resized: many sizes in a row become one new texture.
+        final sizes = <Size>[];
+        final sw = Stopwatch()..start();
+        int? settledMs;
+        void record() {
+          final s = texture();
+          if (s == null) return;
+          sizes.add(s);
+          if (s == const Size(960, 540)) settledMs ??= sw.elapsedMilliseconds;
+        }
+
+        e.controller.rect.addListener(record);
+        sw.reset();
+        // (No frame between them here, so a slow runner cannot split the burst.)
+        for (final w in [1200, 1100, 1000, 960]) {
+          unawaited(e.setOutputSize(w, w * 9 ~/ 16));
+        }
+        await expectDrawnAt(960, 540);
+        _say('resize settled after $settledMs ms; textures made: $sizes');
+        expect(sizes, [const Size(960, 540)], reason: 'the sizes on the way were not skipped');
+        if ((settledMs ?? 0) > 300) {
+          _note('a resize took $settledMs ms to settle on this runner (budget 300 ms).');
+        }
+
+        // What media_kit does by itself on every new `video-params` (a new film, a file whose
+        // picture changes): it sends the film's own size to the native side, and its Dart
+        // side goes on believing 960 x 540. The engine must notice and ask again.
+        sizes.clear();
+        final handle = await e.player.handle;
+        await const MethodChannel('com.alexmercerind/media_kit_video').invokeMethod<void>(
+          'VideoOutputManager.SetSize',
+          {'handle': handle.toString(), 'width': '$ownWidth', 'height': '$ownHeight'},
+        );
+        await _until(
+          tester,
+          'the engine to take 960 x 540 back',
+          () => sizes.contains(own) && sizes.last == const Size(960, 540),
+          state: () => 'textures since: $sizes ${_tell(e)}',
+        );
+        await expectDrawnAt(960, 540);
+
+        // Zero puts the film's own size back.
+        await e.setOutputSize(0, 0);
+        await expectDrawnAt(ownWidth, ownHeight);
+        expect(e.snapshot.playing, isTrue, reason: 'resizing must not stop the film');
+
+        // The same thing for real: a quarter turn changes mpv's video-params, media_kit swaps
+        // the film's sides and sends that size by itself. Which libmpv reports the viewer's
+        // turn there cannot be read from here, so what happens is a NOTE, not a verdict.
+        await e.setOutputSize(960, 540);
+        await expectDrawnAt(960, 540);
+        sizes.clear();
+        await e.applyPicture(PictureAdjust(rotation: 90));
+        final turned = Size(own.height, own.width);
+        final turn = Stopwatch()..start();
+        while (turn.elapsed < const Duration(seconds: 8) &&
+            !(sizes.contains(turned) && sizes.last == const Size(960, 540))) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        final swapped = (e.snapshot.width, e.snapshot.height) == (ownHeight, ownWidth);
+        if (!swapped) {
+          _note(
+            'after a quarter turn the engine still reports ${e.snapshot.width} x '
+            '${e.snapshot.height}: the picture layer must swap the sides itself for outputSize().',
+          );
+        } else if (texture() != const Size(960, 540)) {
+          _note(
+            'after a quarter turn the texture is ${texture()} instead of 960 x 540 '
+            '(textures since the turn: $sizes).',
+          );
+        } else {
+          _say('a quarter turn: textures $sizes, back at the size asked for');
+        }
+        e.controller.rect.removeListener(record);
+      });
+    }, timeout: _perTest);
+
+    testWidgets('Balanced dithers and scales properly; Fast is media_kit again', (tester) async {
+      await _withEngine(tester, 'quality', mkv, (e) async {
+        final platform = Platform.isAndroid ? PicturePlatform.android : PicturePlatform.windows;
+        // configure() applied the default.
+        expect(const Settings().pictureQuality, PictureQuality.balanced);
+        expect(e.pictureQuality, PictureQuality.balanced);
+        await _expectOptions(
+          e,
+          'Balanced, from configure()',
+          pictureQualityOptions(PictureQuality.balanced, platform),
+        );
+        _say('balanced: dither=${await e.property('dither')} scale=${await e.property('scale')}');
+
+        await e.applyPictureQuality(PictureQuality.fast);
+        await _expectOptions(e, 'Fast', pictureQualityOptions(PictureQuality.fast, platform));
+        // The two the 2.3 picture issue names, read plainly.
+        expect(await e.property('dither'), 'no');
+        if (!Platform.isAndroid) expect(await e.property('scale'), 'bilinear');
+
+        await e.applyPictureQuality(PictureQuality.best);
+        await _expectOptions(e, 'Best', pictureQualityOptions(PictureQuality.best, platform));
+
+        await e.applyPictureQuality(PictureQuality.balanced);
+        await _expectOptions(
+          e,
+          'Balanced again',
+          pictureQualityOptions(PictureQuality.balanced, platform),
+        );
+        if (Platform.isWindows) {
+          await _expectOptions(e, 'configure()', {'hr-seek-framedrop': 'yes'});
+        }
+        // The film still plays with all of it on (software rendering here: this says the
+        // options are accepted, not that they are fast).
+        await _expectPlays(tester, e);
+        final lowered = <PictureQuality>[];
+        final sub = e.qualityLowered.listen(lowered.add);
+        await tester.pump(const Duration(seconds: 1));
+        await sub.cancel();
+        expect(lowered, isEmpty, reason: 'no step down before ten seconds of evidence');
+      });
+    }, timeout: _perTest);
+
+    testWidgets('hardware decoding switches on a playing film and it plays on', (tester) async {
+      await _withEngine(tester, 'hwdec', seekFilm, (e) async {
+        await e.setLoopFile(true);
+        await _expectPlays(tester, e);
+        Future<void> playsOn(String what) async {
+          final then = e.player.state.position;
+          final started = Stopwatch()..start();
+          await _until(
+            tester,
+            'the film to play on $what',
+            // Looping: a position behind `then` is the film having started again.
+            () =>
+                started.elapsedMilliseconds > 400 &&
+                (e.player.state.position > then + const Duration(milliseconds: 700) ||
+                    e.player.state.position < then),
+            state: () => _tell(e),
+          );
+          expect(e.snapshot.playing, isTrue, reason: _tell(e));
+        }
+
+        await e.setHwdec(true);
+        expect(await e.property('hwdec'), 'auto-safe');
+        await playsOn('with hardware decoding asked for');
+        // No GPU on a hosted runner: mpv falls back by itself, and says what it uses.
+        _say('hwdec=auto-safe → hwdec-current=${await e.property('hwdec-current')}');
+        await e.setHwdec(false);
+        expect(await e.property('hwdec'), 'no');
+        await playsOn('with hardware decoding off again');
+      });
+    }, timeout: _perTest);
+
+    testWidgets('mpv draws the subtitles itself on Windows', (tester) async {
+      await _withEngine(tester, 'subtitle-owner', mkv, (e) async {
+        await e.attachSubtitle(sidecar);
+        await _until(tester, 'the sidecar', () => e.snapshot.hasSubtitle, state: () => _tell(e));
+        if (Platform.isAndroid) return; // there Flutter draws plain text subtitles
+        expect(e.drawsSubtitlesInFlutter, isFalse);
+        expect(e.subtitleCue.isEmpty, isTrue);
+        expect(await e.property('sub-visibility'), 'yes');
       });
     }, timeout: _perTest);
   });

@@ -1,13 +1,17 @@
-// The film gate: a strip of 35 mm film as the seek bar. The playhead is the frame in the gate;
-// release snaps to a chapter within 6 px; dragging UP switches to FINE (1/8 gain).
-// Played, buffered and still-to-come read as three clearly different tones; hovering (or
+// The film gate: the seek bar. At rest it is a thin lit line with a tungsten bulb at the
+// position, so it sits lightly on the picture; under a pointer or a finger it opens into a
+// strip of 35 mm film with its sprocket holes. Release snaps to a chapter within 6 px;
+// dragging UP switches to FINE (1/8 gain).
+// Played is solid tungsten, buffered and still-to-come are two strengths of ink; hovering (or
 // dragging) shows the time under the pointer above the strip, with the chapter it falls in and,
 // when the owner supplies one, a frame of the film there.
 //
 // The hover and drag state live HERE: a pointer moving over the strip rebuilds this widget
 // and nothing above it.
 import 'dart:math' as math;
+import 'dart:ui' show ClipOp, lerpDouble;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -47,6 +51,9 @@ class FilmGate extends StatefulWidget {
   /// the time alone.
   final Widget? preview;
 
+  /// How thick the line is at rest. Null: 6 px where there is a mouse, 8 px on a touch screen.
+  final double? restHeight;
+
   const FilmGate({
     super.key,
     required this.position,
@@ -64,22 +71,66 @@ class FilmGate extends StatefulWidget {
     this.hitHeight,
     this.onPreview,
     this.preview,
+    this.restHeight,
   });
 
   @override
   State<FilmGate> createState() => _FilmGateState();
 }
 
-class _FilmGateState extends State<FilmGate> with SingleTickerProviderStateMixin {
+class _FilmGateState extends State<FilmGate> with TickerProviderStateMixin {
   double? _dragSeconds;
   double _dragStartDy = 0;
   bool _fine = false;
   bool _detentFlash = false;
   double? _hoverDx;
+  bool _pressed = false;
+  bool _open = false;
   late final AnimationController _flicker = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 500),
   );
+
+  /// 0 = the thin line at rest, 1 = the open strip. Opens quickly under the pointer and
+  /// closes at half the speed, so a pointer passing over it does not make it flap.
+  late final AnimationController _opening = AnimationController(
+    vsync: this,
+    duration: Tokens.durFast,
+    reverseDuration: Tokens.durBase,
+  );
+  late final CurvedAnimation _opened = CurvedAnimation(
+    parent: _opening,
+    curve: Tokens.easeOut,
+    reverseCurve: Tokens.easeOut.flipped,
+  );
+  late final Listenable _repaint = Listenable.merge([_flicker, _opened]);
+
+  /// Opens the strip while a pointer is over it, a finger is on it or a drag is under way.
+  void _syncOpen() {
+    final open = _hoverDx != null || _dragSeconds != null || _pressed;
+    if (!mounted || open == _open) return;
+    _open = open;
+    if (House.of(context).reducedMotion) {
+      _opening.value = open ? 1 : 0;
+    } else if (open) {
+      _opening.forward();
+    } else {
+      _opening.reverse();
+    }
+  }
+
+  void _press(bool down) {
+    if (!mounted || _pressed == down) return;
+    setState(() => _pressed = down);
+    _syncOpen();
+  }
+
+  double get _restHeight =>
+      widget.restHeight ??
+      switch (defaultTargetPlatform) {
+        TargetPlatform.android || TargetPlatform.iOS || TargetPlatform.fuchsia => 8,
+        _ => 6,
+      };
 
   @override
   void didUpdateWidget(FilmGate old) {
@@ -93,6 +144,8 @@ class _FilmGateState extends State<FilmGate> with SingleTickerProviderStateMixin
 
   @override
   void dispose() {
+    _opened.dispose();
+    _opening.dispose();
     _flicker.dispose();
     super.dispose();
   }
@@ -108,6 +161,7 @@ class _FilmGateState extends State<FilmGate> with SingleTickerProviderStateMixin
       _dragSeconds = target;
       _detentFlash = crossed;
     });
+    _syncOpen();
     widget.onScrub?.call(target);
     widget.onPreview?.call(target);
   }
@@ -149,9 +203,13 @@ class _FilmGateState extends State<FilmGate> with SingleTickerProviderStateMixin
             cursor: SystemMouseCursors.click,
             onHover: (e) {
               setState(() => _hoverDx = e.localPosition.dx);
+              _syncOpen();
               if (widget.duration > 0) widget.onPreview?.call(_secondsAt(e.localPosition.dx, w));
             },
-            onExit: (_) => setState(() => _hoverDx = null),
+            onExit: (_) {
+              setState(() => _hoverDx = null);
+              _syncOpen();
+            },
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onHorizontalDragStart: (d) {
@@ -193,8 +251,14 @@ class _FilmGateState extends State<FilmGate> with SingleTickerProviderStateMixin
                   _fine = false;
                   _detentFlash = false;
                 });
+                _syncOpen();
               },
-              onTapUp: (d) => widget.onSeek(_secondsAt(d.localPosition.dx, w)),
+              onTapDown: (_) => _press(true),
+              onTapCancel: () => _press(false),
+              onTapUp: (d) {
+                _press(false);
+                widget.onSeek(_secondsAt(d.localPosition.dx, w));
+              },
               child: Stack(
                 clipBehavior: Clip.none,
                 children: [
@@ -209,7 +273,7 @@ class _FilmGateState extends State<FilmGate> with SingleTickerProviderStateMixin
                         width: w.isFinite ? w : null,
                         height: widget.height,
                         child: AnimatedBuilder(
-                          animation: _flicker,
+                          animation: _repaint,
                           builder: (context, _) => CustomPaint(
                             painter: _GatePainter(
                               fraction: (shown / dur).clamp(0.0, 1.0),
@@ -219,7 +283,10 @@ class _FilmGateState extends State<FilmGate> with SingleTickerProviderStateMixin
                               loopB: widget.loopB == null ? null : widget.loopB! / dur,
                               palette: p,
                               edgeLit: _detentFlash,
-                              frameVisible: !widget.buffering || _flicker.value < 0.5,
+                              headLit: !widget.buffering || _flicker.value < 0.5,
+                              open: _opened.value,
+                              restHeight: math.min(_restHeight, widget.height),
+                              dragging: _dragSeconds != null,
                             ),
                           ),
                         ),
@@ -315,9 +382,23 @@ class SeekPreviewBubble extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          AspectRatio(
-            aspectRatio: 16 / 9,
-            child: ColoredBox(color: Tokens.pictureBg, child: picture),
+          // The frame in the gate: the film's picture in a lit 16:9 window with a tungsten edge.
+          Padding(
+            padding: const EdgeInsets.fromLTRB(3, 3, 3, 0),
+            child: AspectRatio(
+              aspectRatio: 16 / 9,
+              child: DecoratedBox(
+                position: DecorationPosition.foreground,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(Tokens.radiusSm + 1),
+                  border: Border.all(color: p.accent, width: 1.5),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(Tokens.radiusSm + 1),
+                  child: ColoredBox(color: Tokens.pictureBg, child: picture),
+                ),
+              ),
+            ),
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: Tokens.space2, vertical: Tokens.space1),
@@ -341,19 +422,40 @@ class SeekPreviewBubble extends StatelessWidget {
   }
 }
 
+/// The disc that marks the position: 14 px at rest, 16 px on the open strip (it has to stand
+/// clear of a thicker line), 18 px under a dragging finger.
+const double _headRest = 14, _headOpen = 16, _headDragging = 18;
+
+/// How much of the open strip's height the line takes: the rest is the film's margins, where
+/// the sprocket holes are.
+const double _openLine = 0.3;
+
 class _GatePainter extends CustomPainter {
   final double fraction, buffered;
   final double? loopA, loopB;
   final List<double> detents;
   final HousePalette palette;
-  final bool edgeLit, frameVisible;
+
+  /// A chapter was just crossed: the head flashes.
+  final bool edgeLit;
+
+  /// False on the dark half of the buffering blink.
+  final bool headLit;
+
+  /// 0 = the thin line, 1 = the open strip of film.
+  final double open;
+  final double restHeight;
+  final bool dragging;
   _GatePainter({
     required this.fraction,
     required this.buffered,
     required this.detents,
     required this.palette,
     required this.edgeLit,
-    required this.frameVisible,
+    required this.headLit,
+    required this.open,
+    required this.restHeight,
+    required this.dragging,
     this.loopA,
     this.loopB,
   });
@@ -363,60 +465,105 @@ class _GatePainter extends CustomPainter {
     final p = palette;
     final w = size.width;
     final h = size.height;
-    canvas.drawRect(Offset.zero & size, Paint()..color = p.bgElevated.withValues(alpha: 0.92));
-    canvas.drawRect(
-      Offset.zero & size,
-      Paint()
-        ..color = p.border
-        ..style = PaintingStyle.stroke,
-    );
-    final inset = h * 0.25;
-    final body = Rect.fromLTWH(0, inset, w, h - inset * 2);
-    // Still to come: the dark base of the strip.
-    canvas.drawRect(body, Paint()..color = p.surface);
-    // Buffered: a lighter grey band ahead of the playhead.
-    canvas.drawRect(
-      Rect.fromLTWH(0, body.top, w * buffered, body.height),
-      Paint()..color = p.ink.withValues(alpha: 0.2),
-    );
-    // Played: tungsten, unmistakable.
-    canvas.drawRect(
-      Rect.fromLTWH(0, body.top, w * fraction, body.height),
-      Paint()..color = p.accent.withValues(alpha: 0.62),
-    );
-    // Sprocket perforations: 4 px strips 5 px from each edge.
-    final hole = Paint()..color = p.surface2;
-    for (var x = 7.0; x < w; x += 17) {
-      canvas.drawRect(Rect.fromLTWH(x, 5, 3, 4), hole);
-      canvas.drawRect(Rect.fromLTWH(x, h - 9, 3, 4), hole);
+    final cy = h / 2;
+    // Whole pixels whenever the bar is standing still, so its edges are crisp and the played
+    // part is the accent colour to the last row; in between, the growth is smooth.
+    final still = open == 0 || open == 1;
+    Rect band(double height) {
+      final r = Rect.fromLTWH(0, cy - height / 2, w, height);
+      return still ? Rect.fromLTRB(0, r.top.roundToDouble(), w, r.bottom.roundToDouble()) : r;
     }
-    // Chapter ticks, full height of the body, visible over played and unplayed alike.
-    final mark = Paint()..color = p.ink.withValues(alpha: 0.55);
+
+    final body = band(lerpDouble(restHeight, math.max(restHeight, h * _openLine), open)!);
+
+    if (open > 0) {
+      // The strip the line opens into: its dark base, then the sprocket holes 5 px in from
+      // each edge, uncovered as the base grows over them.
+      final strip = RRect.fromRectAndRadius(
+        band(lerpDouble(body.height, h, open)!),
+        const Radius.circular(Tokens.radiusSm),
+      );
+      canvas.drawRRect(strip, Paint()..color = p.bgElevated.withValues(alpha: 0.92 * open));
+      canvas.save();
+      canvas.clipRRect(strip);
+      final hole = Paint()..color = p.surface2.withValues(alpha: open);
+      for (var x = 7.0; x < w - 3; x += 17) {
+        canvas.drawRect(Rect.fromLTWH(x, 5, 3, 4), hole);
+        canvas.drawRect(Rect.fromLTWH(x, h - 9, 3, 4), hole);
+      }
+      canvas.restore();
+    }
+
+    // The line itself: three parts side by side, none painted over another, so each is
+    // exactly its own colour. Chapters are 2 px gaps cut out of it: what is behind (the
+    // picture, or the strip's base) shows through.
+    canvas.save();
+    canvas.clipRRect(RRect.fromRectAndRadius(body, const Radius.circular(3)));
     for (final d in detents) {
       if (d <= 0 || d >= 1) continue;
-      canvas.drawRect(Rect.fromLTWH(d * w - 0.5, body.top, 2, body.height), mark);
+      final x = (d * w).roundToDouble();
+      canvas.clipRect(
+        Rect.fromLTRB(x - 1, body.top, x + 1, body.bottom),
+        clipOp: ClipOp.difference,
+        doAntiAlias: false,
+      );
     }
+    final playedTo = w * fraction;
+    final bufferedTo = w * math.max(buffered, fraction);
+    Paint flat(Color c) => Paint()
+      ..color = c
+      ..isAntiAlias = false; // neighbours share an edge: no seam between them
+    canvas.drawRect(
+      Rect.fromLTRB(bufferedTo, body.top, w, body.bottom),
+      flat(p.ink.withValues(alpha: 0.22)),
+    );
+    if (bufferedTo > playedTo) {
+      canvas.drawRect(
+        Rect.fromLTRB(playedTo, body.top, bufferedTo, body.bottom),
+        flat(p.ink.withValues(alpha: 0.38)),
+      );
+    }
+    canvas.drawRect(Rect.fromLTRB(0, body.top, playedTo, body.bottom), flat(p.accent));
+    canvas.restore();
+
+    // The A–B loop: a crimson band riding just above the line.
     final a = loopA;
     if (a != null) {
       final b = loopB ?? a;
-      canvas.drawRect(
-        Rect.fromLTRB(a * w, body.top - 3, (b * w).clamp(a * w + 2, w), body.top),
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTRB(a * w, body.top - 5, (b * w).clamp(a * w + 2, w), body.top - 2),
+          const Radius.circular(1.5),
+        ),
         Paint()..color = p.accent2Lit,
       );
     }
-    if (!frameVisible) return;
-    // The frame in the gate: a lit 16:9 window with a 1 px accent edge.
-    final fh = body.height + 8;
-    final fw = fh * 16 / 9;
-    final fx = (fraction * w - fw / 2).clamp(0.0, (w - fw).clamp(0.0, w));
-    final frame = Rect.fromLTWH(fx, body.top - 4, fw, fh);
-    canvas.drawRect(frame, Paint()..color = p.accent.withValues(alpha: edgeLit ? 0.34 : 0.2));
-    canvas.drawRect(
-      frame,
+
+    // The head: a tungsten bulb exactly on the position. Not held inside the bar: at the very
+    // start and the very end half of it hangs over, which is what "at the end" looks like.
+    final centre = Offset(fraction * w, body.center.dy);
+    final radius = lerpDouble(_headRest, dragging ? _headDragging : _headOpen, open)! / 2;
+    final strength = headLit ? 1.0 : 0.35;
+    canvas.drawCircle(
+      centre,
+      radius + 1,
       Paint()
-        ..color = edgeLit ? const Color(0xFFFFFFFF) : p.accent
-        ..strokeWidth = 1.5
-        ..style = PaintingStyle.stroke,
+        ..color = p.accent.withValues(alpha: (edgeLit ? 0.85 : 0.55) * strength)
+        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4),
+    );
+    if (open > 0) {
+      // On the open strip the line is nearly as thick as the head and the same colour: a thin
+      // ring of the strip's own dark keeps the head a separate thing.
+      canvas.drawCircle(
+        centre,
+        radius + 1.5,
+        Paint()..color = p.bgElevated.withValues(alpha: 0.92 * open),
+      );
+    }
+    canvas.drawCircle(
+      centre,
+      radius,
+      Paint()..color = (edgeLit ? p.ink : p.accent).withValues(alpha: strength),
     );
   }
 
@@ -425,9 +572,12 @@ class _GatePainter extends CustomPainter {
       o.fraction != fraction ||
       o.buffered != buffered ||
       o.edgeLit != edgeLit ||
-      o.frameVisible != frameVisible ||
+      o.headLit != headLit ||
+      o.open != open ||
+      o.restHeight != restHeight ||
+      o.dragging != dragging ||
       o.palette != palette ||
       o.loopA != loopA ||
       o.loopB != loopB ||
-      o.detents.length != detents.length;
+      !listEquals(o.detents, detents);
 }

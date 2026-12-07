@@ -2,6 +2,7 @@
 // everything the Auditorium shows about it. SessionNotifier (session.dart) is the only writer.
 import 'package:path/path.dart' as p;
 
+import '../engine/episode.dart';
 import '../engine/models/models.dart';
 import '../engine/picture.dart';
 import '../engine/playback.dart';
@@ -67,19 +68,36 @@ class FilmSession {
     this.upNextAt,
   });
 
-  /// The leader covers the picture: only BEFORE the film starts. A search or a pick made
-  /// from the Booth mid-film shows in the Booth, never over the playing picture.
+  /// The film has not started and what is on this device is still being looked up (its
+  /// fingerprint, a subtitle file beside it, the cache, its own tracks). The film starts the
+  /// moment that is over: the session sets [started] in the same breath as the search goes
+  /// online, so a search on the network never shows here. It runs behind the playing film
+  /// ([subtitlesBusy]) and reports in the subtitle sheet.
   bool get threadingVisible =>
       !started && threading.phase != LeaderPhase.done && threading.phase != LeaderPhase.idle;
 
-  /// A subtitle search or download is running right now (for the Booth's status line).
+  /// A subtitle search or download is running right now, before the film starts or behind
+  /// it while it plays (the subtitle sheet's status line, and the mark on the player's
+  /// caption button).
   bool get subtitlesBusy =>
       !threading.stalled &&
       (threading.phase == LeaderPhase.hashing ||
           threading.phase == LeaderPhase.searching ||
           threading.phase == LeaderPhase.downloading);
 
-  String get displayTitle => title ?? parsed?.title ?? file.displayName;
+  /// What the film is called everywhere it is named (the player's top bar, the opening
+  /// screen, the lock screen): its title with the episode after it, "Severance S02E03", so
+  /// two episodes never read the same. A file nobody could read a title from keeps its name.
+  String get displayTitle {
+    final known = title ?? parsed?.title;
+    if (known == null) return file.displayName;
+    return withEpisodeTag(
+      known,
+      file.displayName,
+      season: parsed?.season,
+      episode: parsed?.episode,
+    );
+  }
 
   String? get nextName => nextPath == null ? null : p.basename(nextPath!);
   String? get previousName => previousPath == null ? null : p.basename(previousPath!);
