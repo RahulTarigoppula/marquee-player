@@ -10,11 +10,13 @@ import 'package:clock/clock.dart';
 import 'package:flutter/widgets.dart' show AppLifecycleListener, AppLifecycleState, WidgetsBinding;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../db/database.dart' show kLobbyRailLimit;
+import '../db/database.dart' show MarkUndo, WatchedMark, kLobbyRailLimit;
+import '../engine/hash.dart';
 import '../engine/library.dart';
 import '../engine/models/media.dart';
 import '../engine/models/settings.dart';
 import '../platform/cloud_files.dart';
+import '../platform/files.dart' show OpenedFile, chunkReaderFor;
 import '../platform/library_scan.dart';
 import '../player/thumbnailer.dart';
 import 'notice.dart';
@@ -31,6 +33,13 @@ const _viewKey = 'lobby_view';
 
 /// Back in the app after this long away: look for new videos.
 const Duration kRescanAfterAway = Duration(minutes: 1);
+
+/// "Marked as watched" can be taken back for this long (the notice's Undo).
+const Duration kMarkUndoWindow = Duration(seconds: 6);
+
+/// Marking more videos than this that have never been opened says so first: each one is read
+/// (two small pieces) to know which film it is, and a slow disk takes a moment.
+const int kMarkQuietly = 12;
 
 /// A cache smaller than this (a few hundred videos) is decoded and encoded where it stands:
 /// starting an isolate would take longer than the work. Anything larger goes off the UI
@@ -109,6 +118,10 @@ class DeviceLibrary {
     this.scanning = false,
     this.scanned = false,
   });
+
+  /// Android, first run: the videos are one system question away, and it has not been asked
+  /// (or was never answered with a no). Home's "Show my videos" shows while this is true.
+  bool get canAsk => source == LibrarySource.mediaStore && access == VideoAccess.denied && !asked;
 
   DeviceLibrary copyWith({
     List<LibraryItem>? items,
@@ -239,8 +252,14 @@ class DeviceLibraryNotifier extends AsyncNotifier<DeviceLibrary> {
     );
     if (changed) {
       unawaited(_saveCache(items));
+      final thumbs = ref.read(libraryThumbsProvider);
       unawaited(
-        ref.read(libraryThumbsProvider.notifier).prune({for (final i in items) thumbKey(i)}),
+        ref.read(libraryThumbsProvider.notifier).prune({
+          for (final i in items) thumbKey(i),
+          // A frame from before 2.3 stays until its video's new one has been made.
+          for (final i in items)
+            if (!thumbs.has(thumbKey(i))) legacyThumbKey(i),
+        }),
       );
     }
   }
@@ -284,6 +303,13 @@ class DeviceLibraryNotifier extends AsyncNotifier<DeviceLibrary> {
     if (access != VideoAccess.denied) await refresh();
   }
 
+  /// Home's "Show my videos" on a phone: the Library tab comes to the front at once and the
+  /// system's question is asked over it; a yes fills the tab by itself.
+  Future<void> showMyVideos() async {
+    ref.read(lobbyViewProvider.notifier).setTab(LobbyTab.library);
+    await requestAccess();
+  }
+
   /// The app lost the foreground (or the window its focus).
   void wentAway() => _leftAt ??= clock.now();
 
@@ -297,6 +323,10 @@ class DeviceLibraryNotifier extends AsyncNotifier<DeviceLibrary> {
     final longAway = clock.now().difference(left) >= kRescanAfterAway;
     if (ref.read(sessionProvider) != null) {
       _stale = _stale || longAway;
+      // The scan waits for the film to close. The permission does not: it is one cheap
+      // question, and a yes or a no given in the system settings a moment ago would otherwise
+      // go unnoticed until the app had been away for a minute with no film open.
+      if (cur.source == LibrarySource.mediaStore) unawaited(_recheckAccess(cur.access));
       return;
     }
     if (longAway) {
@@ -307,8 +337,24 @@ class DeviceLibraryNotifier extends AsyncNotifier<DeviceLibrary> {
   }
 
   Future<void> _recheckAccess(VideoAccess had) async {
-    final access = await videoPermission();
-    if (ref.mounted && access != had) await refresh();
+    final VideoAccess access;
+    try {
+      access = await videoPermission();
+    } on Object {
+      return;
+    }
+    if (!ref.mounted || access == had) return;
+    if (ref.read(sessionProvider) == null) {
+      await refresh();
+      return;
+    }
+    // A film is playing: say what is true now, and look for the videos when it closes.
+    _stale = true;
+    final cur = state.value;
+    if (cur == null) return;
+    state = AsyncData(
+      cur.copyWith(access: access, items: access == VideoAccess.denied ? const [] : null),
+    );
   }
 
   /// What the thumbnailer learned about a file (the Windows scan knows names and sizes only).
@@ -370,6 +416,152 @@ class DeviceLibraryNotifier extends AsyncNotifier<DeviceLibrary> {
     if (hash == null) return;
     await ref.read(databaseProvider).saveResume(hash, 0, card.durationMs ?? 0);
   }
+
+  // ───────────────────────────── hidden folders ─────────────────────────────
+
+  /// Puts a folder away: its videos leave the Library's lists (and its search), nothing else
+  /// changes. A folder that is open is closed first.
+  Future<void> hideFolder(String path) async {
+    if (ref.read(libraryBrowseProvider).folder == path) {
+      ref.read(libraryBrowseProvider.notifier).closeFolder();
+    }
+    await ref.read(hiddenFoldersProvider.notifier).hide(path);
+  }
+
+  /// Brings a hidden folder back (Settings › Library, and the Undo of [hideFolder]).
+  Future<void> showFolder(String path) => ref.read(hiddenFoldersProvider.notifier).show(path);
+
+  // ───────────────────────────── watched, by hand ─────────────────────────────
+
+  /// Marks [items] as watched without playing them, and says so with an Undo. The ones that
+  /// already are watched are left alone. Returns how many were marked.
+  ///
+  /// A video the history has never seen is read first (two 64 KiB pieces, never on the UI
+  /// isolate's time) to know which film it is: watched is remembered per film, not per path,
+  /// so it survives a move or a rename. One that cannot be read (gone, in the cloud only,
+  /// too small to tell apart) is not marked, and the notice says so.
+  Future<int> markWatched(List<LibraryItem> items) async {
+    final notice = ref.read(noticeProvider.notifier);
+    final db = ref.read(databaseProvider);
+    final history = ref.read(libraryHistoryProvider);
+    final todo = [
+      for (final i in items)
+        if (!(history[historyKey(i.locator)]?.finished ?? false)) i,
+    ];
+    if (todo.isEmpty) return 0;
+    final unread = todo.where((i) => history[historyKey(i.locator)]?.hash == null).length;
+    if (unread > kMarkQuietly) {
+      notice.show(
+        'Marking ${todo.length} videos as watched…',
+        duration: const Duration(minutes: 1),
+      );
+    }
+    final marks = <WatchedMark>[];
+    // A few at a time: fast on any disk, and never a burst of fifty open files.
+    for (var at = 0; at < todo.length; at += 4) {
+      final some = todo.skip(at).take(4);
+      final made = await Future.wait([
+        for (final i in some) _markFor(i, history[historyKey(i.locator)]),
+      ]);
+      marks.addAll(made.nonNulls);
+    }
+    MarkUndo? undo;
+    try {
+      if (marks.isNotEmpty) undo = await db.markWatched(marks);
+    } on Object {
+      undo = null;
+    }
+    if (undo == null) {
+      notice.show(
+        todo.length == 1
+            ? 'That video could not be read, so it was not marked.'
+            : 'Those videos could not be read, so none was marked.',
+      );
+      return 0;
+    }
+    final n = marks.length;
+    _markedNotice(
+      n == todo.length
+          ? (n == 1 ? 'Marked as watched.' : 'Marked $n videos as watched.')
+          : 'Marked $n of ${todo.length} as watched. The rest could not be read.',
+      undo,
+    );
+    return n;
+  }
+
+  /// Marks every video of one folder as watched ([markWatched]).
+  Future<int> markFolderWatched(String folderPath) =>
+      markWatched(inFolder(state.value?.items ?? const <LibraryItem>[], folderPath));
+
+  /// Marks [items] as not watched: watched or stopped part-way, they read as never started.
+  /// Says so with an Undo; returns how many films changed.
+  Future<int> markUnwatched(List<LibraryItem> items) async {
+    final history = ref.read(libraryHistoryProvider);
+    final ids = [
+      for (final i in items)
+        if (history[historyKey(i.locator)] case final c? when c.finished || c.positionMs > 0) c.id,
+    ];
+    if (ids.isEmpty) return 0;
+    final MarkUndo undo;
+    try {
+      undo = await ref.read(databaseProvider).markUnwatched(ids);
+    } on Object {
+      return 0;
+    }
+    if (undo.isEmpty) return 0;
+    _markedNotice(
+      undo.count == 1 ? 'Marked as not watched.' : 'Marked ${undo.count} videos as not watched.',
+      undo,
+    );
+    return undo.count;
+  }
+
+  void _markedNotice(String text, MarkUndo undo) {
+    final db = ref.read(databaseProvider);
+    ref
+        .read(noticeProvider.notifier)
+        .show(
+          text,
+          actionLabel: 'Undo',
+          // Nothing to say when it fails: the marks simply stay as they are.
+          onAction: () => unawaited(db.undoMarks(undo).then((_) {}, onError: (Object _) {})),
+          duration: kMarkUndoWindow,
+        );
+  }
+
+  Future<WatchedMark?> _markFor(LibraryItem item, LobbyCard? card) async {
+    final hash = card?.hash ?? await _fingerprint(item);
+    if (hash == null) return null;
+    return WatchedMark(
+      // The history's own spelling of the path, when it has one: that is the row to find.
+      locator: card?.locator ?? item.locator,
+      displayName: item.name,
+      sizeBytes: item.sizeBytes,
+      hash: hash,
+      durationMs: item.durationMs ?? card?.durationMs,
+      origin: item.locator.startsWith('content://') ? 'contentUri' : 'localPath',
+    );
+  }
+
+  /// The film's fingerprint, read the way the player reads it when the film is opened. Null
+  /// when it cannot be had: the file is gone or locked, is smaller than the fingerprint
+  /// needs, or lives in the cloud only (reading it would download the whole film).
+  Future<MovieHash?> _fingerprint(LibraryItem item) async {
+    try {
+      var size = item.sizeBytes;
+      if (!item.locator.startsWith('content://')) {
+        if (await isCloudOnlyFileOffThread(item.locator)) return null;
+        // The size is part of the fingerprint: ask the disk, not a scan that may be stale.
+        size = await File(item.locator).length();
+      }
+      final file = OpenedFile(locator: item.locator, displayName: item.name, sizeBytes: size);
+      return await movieHashOf(await chunkReaderFor(file), size).timeout(_fingerprintWithin);
+    } on Object {
+      return null;
+    }
+  }
+
+  static const _fingerprintWithin = Duration(seconds: 10);
 }
 
 final deviceLibraryProvider = AsyncNotifierProvider<DeviceLibraryNotifier, DeviceLibrary>(
@@ -388,9 +580,6 @@ final libraryNeighboursProvider =
 
 // ───────────────────────────── play history, joined by locator ─────────────────────────────
 
-/// Windows paths compare without case; a content:// URI is exact.
-String historyKey(String locator) => locator.contains('://') ? locator : locator.toLowerCase();
-
 /// The marks of EVERY played film, asked for only once the Home rail is full (see
 /// [libraryHistoryProvider]). The rail's own stream is the signal to ask again: it speaks
 /// whenever a film is played or removed, or a resume point moves. Never an error: without an
@@ -404,8 +593,20 @@ final _olderMarksProvider = FutureProvider<List<LobbyCard>>((ref) async {
   }
 });
 
-/// What the database knows about each file that has been played, by [historyKey]: resume
-/// position, watched, the grabbed frame's id.
+/// The videos that were marked as watched in the Library and never played: the Home rail
+/// leaves them out (they are not "recently played"), so they are asked for here. Asked again
+/// whenever the rail speaks, like [_olderMarksProvider]; never an error.
+final _markedOnlyProvider = FutureProvider<List<LobbyCard>>((ref) async {
+  ref.watch(libraryProvider);
+  try {
+    return await ref.watch(databaseProvider).markedOnly();
+  } on Object {
+    return const [];
+  }
+});
+
+/// What the database knows about each file that has been played (or marked as watched), by
+/// [historyKey]: resume position, watched, the grabbed frame's id.
 final libraryHistoryProvider = Provider<Map<String, LobbyCard>>((ref) {
   final cards = ref.watch(libraryProvider).value ?? const <LobbyCard>[];
   // The rail lists the newest [kLobbyRailLimit] films. While it is not full it is the whole
@@ -414,11 +615,34 @@ final libraryHistoryProvider = Provider<Map<String, LobbyCard>>((ref) {
   final older = cards.length < kLobbyRailLimit
       ? const <LobbyCard>[]
       : ref.watch(_olderMarksProvider).value ?? const <LobbyCard>[];
+  final marked = ref.watch(_markedOnlyProvider).value ?? const <LobbyCard>[];
   return {
     for (final c in older) historyKey(c.locator): c,
+    for (final c in marked) historyKey(c.locator): c,
     // Last, so they win: the rail's cards carry everything, the marks only the progress.
     for (final c in cards) historyKey(c.locator): c,
   };
+});
+
+/// Every folder's videos in natural order, by folder path. Worked out once per scan, and only
+/// when something asks (a folder's picture does).
+final libraryByFolderProvider = Provider<Map<String, List<LibraryItem>>>((ref) {
+  final items =
+      ref.watch(deviceLibraryProvider.select((s) => s.value?.items)) ?? const <LibraryItem>[];
+  return videosByFolder(items);
+});
+
+/// What Home offers to watch next: for the film played last, when it is finished, the next
+/// video of its folder that is not watched ([HomeNext.hero], else null), and the same for up
+/// to [kHomeNextLimit] other folders ([HomeNext.others]). See [homeNextUp] for the rule.
+final homeNextProvider = Provider<HomeNext>((ref) {
+  final played = ref.watch(libraryProvider).value ?? const <LobbyCard>[];
+  // Nothing finished, nothing to offer: the device library is not even asked.
+  if (!played.any((c) => c.finished)) return HomeNext.none;
+  final items =
+      ref.watch(deviceLibraryProvider.select((s) => s.value?.items)) ?? const <LibraryItem>[];
+  if (items.isEmpty) return HomeNext.none;
+  return homeNextUp(played, items, ref.watch(libraryHistoryProvider));
 });
 
 // ───────────────────────────── what the Lobby shows ─────────────────────────────
@@ -435,16 +659,33 @@ class LobbyView {
 class LobbyViewNotifier extends AsyncNotifier<LobbyView> {
   @override
   Future<LobbyView> build() async {
+    final deviceVideos = ref.read(librarySourceProvider) == LibrarySource.mediaStore;
+    final bool played;
     try {
-      final v = await ref.read(databaseProvider).readState(_viewKey);
+      final db = ref.read(databaseProvider);
+      final v = await db.readState(_viewKey);
       if (v is Map) {
         return LobbyView(
           tab: LobbyTab.values.asNameMap()[v['tab']] ?? LobbyTab.home,
           allVideos: v['allVideos'] == true,
         );
       }
+      // Only a phone asks: everywhere else the answer changes nothing.
+      played = !deviceVideos || await db.latestPlayed() != null;
     } on Object {
-      // Defaults.
+      return const LobbyView(); // defaults
+    }
+    if (startsOnLibrary(viewStored: false, deviceVideos: deviceVideos, playedBefore: played)) {
+      // A new phone: Home has nothing on it yet, and the videos are on the other tab. Written
+      // down at once, so the next launch opens where this one was (until another is chosen).
+      const first = LobbyView(tab: LobbyTab.library);
+      unawaited(
+        ref
+            .read(databaseProvider)
+            .writeState(_viewKey, {'tab': first.tab.name, 'allVideos': first.allVideos})
+            .then((_) {}, onError: (Object _) {}),
+      );
+      return first;
     }
     return const LobbyView();
   }
@@ -474,12 +715,13 @@ final lobbyViewProvider = AsyncNotifierProvider<LobbyViewNotifier, LobbyView>(
   LobbyViewNotifier.new,
 );
 
-/// Where the Library tab is right now (not remembered across launches): the search text and
-/// the folder that is open.
+/// Where the Library tab is right now (not remembered across launches): the search text, the
+/// folder that is open and which videos show.
 class LibraryBrowse {
   final String query;
   final String? folder;
-  const LibraryBrowse({this.query = '', this.folder});
+  final LibraryFilter filter;
+  const LibraryBrowse({this.query = '', this.folder, this.filter = LibraryFilter.all});
 }
 
 class LibraryBrowseNotifier extends Notifier<LibraryBrowse> {
@@ -487,17 +729,30 @@ class LibraryBrowseNotifier extends Notifier<LibraryBrowse> {
   LibraryBrowse build() => const LibraryBrowse();
 
   void setQuery(String q) {
-    if (q != state.query) state = LibraryBrowse(query: q, folder: state.folder);
+    if (q != state.query) {
+      state = LibraryBrowse(query: q, folder: state.folder, filter: state.filter);
+    }
   }
 
-  void openFolder(String path) => state = LibraryBrowse(folder: path);
+  /// Everything, not watched yet, started or new. Kept while folders are opened and closed.
+  void setFilter(LibraryFilter filter) {
+    if (filter != state.filter) {
+      state = LibraryBrowse(query: state.query, folder: state.folder, filter: filter);
+    }
+  }
 
-  void closeFolder() => state = LibraryBrowse(query: state.query);
+  void openFolder(String path) => state = LibraryBrowse(folder: path, filter: state.filter);
 
-  /// One step back (Android Back, Esc): out of the search, then out of the folder. False when
-  /// there was nothing to step out of.
+  void closeFolder() => state = LibraryBrowse(query: state.query, filter: state.filter);
+
+  /// One step back (Android Back, Esc): out of the search, then out of the filter, then out
+  /// of the folder. False when there was nothing to step out of.
   bool back() {
     if (state.query.isNotEmpty) {
+      state = LibraryBrowse(folder: state.folder, filter: state.filter);
+      return true;
+    }
+    if (state.filter != LibraryFilter.all) {
       state = LibraryBrowse(folder: state.folder);
       return true;
     }
@@ -517,7 +772,62 @@ final libraryBrowseProvider = NotifierProvider<LibraryBrowseNotifier, LibraryBro
 final lobbyCanGoBackProvider = Provider<bool>((ref) {
   final onLibrary = ref.watch(lobbyViewProvider.select((v) => v.value?.tab == LobbyTab.library));
   final browse = ref.watch(libraryBrowseProvider);
-  return onLibrary && (browse.folder != null || browse.query.isNotEmpty);
+  return onLibrary &&
+      (browse.folder != null || browse.query.isNotEmpty || browse.filter != LibraryFilter.all);
+});
+
+/// The folders the viewer put away from the Library's lists, in the order they were hidden
+/// (folder paths as the scan names them; [pathLeaf] gives the name to show). Settings lists
+/// them with "Show again".
+class HiddenFoldersNotifier extends AsyncNotifier<List<String>> {
+  @override
+  Future<List<String>> build() async {
+    try {
+      return await ref.read(databaseProvider).hiddenFolders();
+    } on Object {
+      return const [];
+    }
+  }
+
+  void _set(List<String> paths) {
+    state = AsyncData(paths);
+    unawaited(
+      ref.read(databaseProvider).writeHiddenFolders(paths).then((_) {}, onError: (Object _) {}),
+    );
+  }
+
+  Future<List<String>> _now() async => state.value ?? await future;
+
+  Future<void> hide(String path) async {
+    final cur = await _now();
+    if (ref.mounted && !cur.contains(path)) _set([...cur, path]);
+  }
+
+  Future<void> show(String path) async {
+    final cur = await _now();
+    if (!ref.mounted || !cur.contains(path)) return;
+    _set([
+      for (final f in cur)
+        if (f != path) f,
+    ]);
+  }
+}
+
+final hiddenFoldersProvider = AsyncNotifierProvider<HiddenFoldersNotifier, List<String>>(
+  HiddenFoldersNotifier.new,
+);
+
+/// The hidden folders as a plain list (empty until the database has answered): what a
+/// screen lists them from.
+final hiddenFolderPathsProvider = Provider<List<String>>(
+  (ref) => ref.watch(hiddenFoldersProvider).value ?? const <String>[],
+);
+
+/// The same as a set, for the listing. The SAME empty set while nothing is hidden, so the
+/// answer arriving from the database regroups nothing.
+final _hiddenFolderSetProvider = Provider<Set<String>>((ref) {
+  final paths = ref.watch(hiddenFoldersProvider).value ?? const <String>[];
+  return paths.isEmpty ? const <String>{} : paths.toSet();
 });
 
 /// What the Library tab lists, already grouped, filtered and sorted (never in a build method:
@@ -531,9 +841,24 @@ class LibraryListing {
   final LibraryFolder? folder;
   final bool showsFolders;
 
-  /// Every video in the library, before any filter.
+  /// Every video the Library lists (the ones in hidden folders are not counted), before the
+  /// search and the filter.
   final int total;
   final String query;
+
+  /// Which videos show ([LibraryBrowse.filter]).
+  final LibraryFilter filter;
+
+  /// The videos that pass the filter and the search, and how many there are before either in
+  /// the place being looked at (the open folder, or the whole library): the toolbar's count,
+  /// `8 of 14 · not watched yet` (see [countText]). While folders show, [shown] counts the
+  /// videos inside them that pass.
+  final int shown;
+  final int of;
+
+  /// How many folders are put away (Settings › Library brings them back): an empty Library
+  /// with this above zero is not a device without videos.
+  final int hiddenFolders;
   const LibraryListing({
     this.folders = const [],
     this.videos = const [],
@@ -541,42 +866,131 @@ class LibraryListing {
     this.showsFolders = false,
     this.total = 0,
     this.query = '',
+    this.filter = LibraryFilter.all,
+    this.shown = 0,
+    this.of = 0,
+    this.hiddenFolders = 0,
   });
+
+  /// The toolbar's count line: `14 videos`, or `8 of 14 · not watched yet` under a filter.
+  String get countText => libraryCountText(shown: shown, of: of, filter: filter);
 }
 
 final libraryListingProvider = Provider<LibraryListing>((ref) {
-  final items =
+  final everything =
       ref.watch(deviceLibraryProvider.select((s) => s.value?.items)) ?? const <LibraryItem>[];
+  final hidden = ref.watch(_hiddenFolderSetProvider);
+  // Hidden folders leave the lists and the search, and nothing else: their videos still play
+  // and still know their neighbours ([libraryNeighboursProvider] reads the whole library).
+  final items = hidden.isEmpty ? everything : withoutHiddenFolders(everything, hidden);
   final sort = ref.watch(settingsValueProvider.select((s) => s.librarySort));
   final browse = ref.watch(libraryBrowseProvider);
   final all = ref.watch(lobbyViewProvider.select((v) => v.value?.allVideos ?? false));
   final query = browse.query.trim();
+  final filter = browse.filter;
   final folderPath = browse.folder;
+  final now = clock.now();
+  // Asked only where it is used: a plain list of every video never reads the history.
+  Map<String, LobbyCard> history() => ref.watch(libraryHistoryProvider);
+  List<LibraryItem> passing(List<LibraryItem> from) =>
+      filter == LibraryFilter.all ? from : filterLibrary(from, filter, history(), now: now);
   if (folderPath != null) {
     final inside = inFolder(items, folderPath);
-    // The folder vanished in a rescan: fall back to the list it was opened from.
+    // The folder vanished in a rescan (or was hidden): fall back to the list it was opened
+    // from.
     if (inside.isNotEmpty) {
+      final videos = sortLibrary(searchLibrary(passing(inside), query), sort);
       return LibraryListing(
-        videos: sortLibrary(searchLibrary(inside, query), sort),
-        folder: groupFolders(inside).first,
+        videos: videos,
+        folder: groupFolders(inside, history: history()).first,
         total: items.length,
         query: query,
+        filter: filter,
+        shown: videos.length,
+        of: inside.length,
+        hiddenFolders: hidden.length,
       );
     }
   }
-  if (query.isNotEmpty) {
+  if (query.isNotEmpty || all) {
+    final videos = sortLibrary(searchLibrary(passing(items), query), sort);
     return LibraryListing(
-      videos: sortLibrary(searchLibrary(items, query), sort),
+      videos: videos,
       total: items.length,
       query: query,
+      filter: filter,
+      shown: videos.length,
+      of: items.length,
+      hiddenFolders: hidden.length,
     );
   }
-  if (all) return LibraryListing(videos: sortLibrary(items, sort), total: items.length);
+  // Folders keep their own numbers (how many videos, how many watched) under a filter; the
+  // filter only decides which folders have something to show.
+  var folders = groupFolders(items, sort: sort, history: history());
+  var shown = items.length;
+  if (filter != LibraryFilter.all) {
+    final matching = passing(items);
+    final withSome = {for (final i in matching) i.folderPath};
+    folders = [
+      for (final f in folders)
+        if (withSome.contains(f.path)) f,
+    ];
+    shown = matching.length;
+  }
   return LibraryListing(
-    folders: groupFolders(items, sort: sort),
+    folders: folders,
     showsFolders: true,
     total: items.length,
+    filter: filter,
+    shown: shown,
+    of: items.length,
+    hiddenFolders: hidden.length,
   );
+});
+
+/// What a folder's picture is made of right now (see [folderPictures]).
+class FolderPictures {
+  /// The folder's first videos that have a frame to draw, four at most, in natural order:
+  /// four make a two-by-two picture, fewer a stack behind the first.
+  final List<LibraryItem> frames;
+
+  /// The videos to ask frames for ([LibraryThumbRequests.request]) so that there are four.
+  final List<LibraryItem> wanted;
+  const FolderPictures({this.frames = const [], this.wanted = const []});
+
+  static bool _same(List<LibraryItem> a, List<LibraryItem> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!identical(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
+  // By the videos themselves: a frame arriving for some OTHER folder rebuilds nothing here.
+  @override
+  bool operator ==(Object other) =>
+      other is FolderPictures && _same(frames, other.frames) && _same(wanted, other.wanted);
+
+  @override
+  int get hashCode => Object.hash(frames.length, wanted.length, frames.firstOrNull?.locator);
+}
+
+/// A folder's picture, by folder path: watch it from the folder's card. A video counts as
+/// having a frame when the library has one for it (new or from before 2.3) or it was played
+/// long enough for the player to keep one.
+final folderPicturesProvider = Provider.autoDispose.family<FolderPictures, String>((ref, path) {
+  final videos = ref.watch(libraryByFolderProvider.select((m) => m[path]));
+  if (videos == null || videos.isEmpty) return const FolderPictures();
+  final thumbs = ref.watch(libraryThumbsProvider);
+  final history = ref.watch(libraryHistoryProvider);
+  final played = ref.watch(thumbnailIndexProvider);
+  final pictures = folderPictures(
+    videos,
+    hasFrame: (i) =>
+        thumbs.frameKey(i) != null || played.contains(history[historyKey(i.locator)]?.id),
+    mayAsk: (i) => thumbs.wants(thumbKey(i)),
+  );
+  return FolderPictures(frames: pictures.frames, wanted: pictures.wanted);
 });
 
 /// Changes the library's order (kept in Settings).
@@ -594,25 +1008,33 @@ abstract interface class LibraryThumbRequests {
   void cancel(LibraryItem item);
 }
 
-/// A sanity bound on waiting requests (cards cancel theirs as they scroll away, so the queue
-/// is normally just what is on screen); beyond it the oldest are dropped.
-const int kThumbBacklog = 400;
-
 /// Windows grabs at most this many frames per run of the app: a huge library fills in over a
 /// few sessions instead of keeping the disk busy for an hour.
 const int kThumbsPerRun = 400;
 
-/// Frames are made one at a time, in the order the cards on screen asked (top to bottom), with
-/// a pause between them, and not at all while a film is playing or the app is out of sight.
+/// Windows rests this long between two frames on one grabber: a frame of the UI's own.
+const Duration kGrabRest = Duration(milliseconds: 16);
+
+/// The system's thumbnail is asked for this wide on Android (and the Windows grabber makes its
+/// frames as wide): sharp on a card at 2x.
+const int kLibraryFrameWidth = 640;
+
+/// Frames are made a few at a time ([thumbsAtOnce]), the one asked for last first (it is what
+/// is on screen now), and not at all while a film is playing or the app is out of sight. The
+/// order and the pace are [ThumbRunner]'s; this is the part that touches the platform.
 class LibraryThumbQueue implements LibraryThumbRequests {
   LibraryThumbQueue(this._ref);
   final Ref _ref;
 
-  /// Waiting requests by [thumbKey], oldest first (a Dart map keeps insertion order).
-  final _pending = <String, LibraryItem>{};
-  String? _inHand;
-  FrameGrabber? _grabber;
-  bool _running = false;
+  late final _runner = ThumbRunner<LibraryItem>(
+    make: _make,
+    atOnce: _atOnce,
+    gap: Platform.isWindows ? kGrabRest : Duration.zero,
+  );
+
+  /// Every grabber made (Windows: one per frame in hand), and the ones not in use.
+  final _grabbers = <FrameGrabber>[];
+  final _free = <FrameGrabber>[];
   bool _paused = false;
   bool _disposed = false;
   int _made = 0;
@@ -625,74 +1047,66 @@ class LibraryThumbQueue implements LibraryThumbRequests {
   void request(LibraryItem item) {
     if (_disposed || _breaker.tripped) return;
     final key = thumbKey(item);
-    if (key == _inHand || _pending.containsKey(key) || _breaker.holds(key)) return;
-    if (!_ref.read(libraryThumbsProvider).wants(key)) return;
-    _pending[key] = item;
-    if (_pending.length > kThumbBacklog) _pending.remove(_pending.keys.first);
-    unawaited(_pump());
+    if (_breaker.holds(key)) return;
+    final thumbs = _ref.read(libraryThumbsProvider);
+    if (!thumbs.wants(key)) return;
+    // A card that still shows its frame from before 2.3 waits behind every card with none.
+    _runner.request(key, item, again: thumbs.has(legacyThumbKey(item)));
   }
 
   @override
-  void cancel(LibraryItem item) => _pending.remove(thumbKey(item));
+  void cancel(LibraryItem item) => _runner.cancel(thumbKey(item));
 
-  /// A film is about to play: stop after the frame in hand and give libmpv back.
+  /// A film is about to play: start nothing more, and give libmpv back (every grabber; a
+  /// frame half made is dropped and asked for again later).
   void pause() {
     _paused = true;
-    unawaited(_grabber?.release());
+    for (final g in _grabbers) {
+      unawaited(g.release());
+    }
   }
 
   void resume() {
     _paused = false;
-    unawaited(_pump());
+    _runner.kick();
   }
 
   /// Back in sight: carry on, unless a film is still playing.
-  void kick() => unawaited(_pump());
+  void kick() => _runner.kick();
 
   bool get _inSight {
     final s = WidgetsBinding.instance.lifecycleState;
     return s == null || s == AppLifecycleState.resumed || s == AppLifecycleState.inactive;
   }
 
-  Future<void> _pump() async {
-    if (_running) return;
-    _running = true;
-    try {
-      while (_pending.isNotEmpty && !_paused && !_disposed && _inSight) {
-        if (_breaker.tripped) {
-          _pending.clear();
-          break;
-        }
-        final source = _ref.read(librarySourceProvider);
-        if (source == LibrarySource.folders && (_made >= kThumbsPerRun || !Platform.isWindows)) {
-          _pending.clear();
-          break;
-        }
-        final key = _pending.keys.first;
-        final item = _pending.remove(key)!;
-        _inHand = key;
-        try {
-          await (source == LibrarySource.mediaStore ? _fromSystem(item, key) : _grab(item, key));
-        } on Object {
-          // Silent by design: the card keeps its title card.
-        }
-        _inHand = null;
-        // Low priority: leave the UI a moment between frames.
-        await Future<void>.delayed(const Duration(milliseconds: 120));
-      }
-    } finally {
-      _running = false;
-    }
+  int _atOnce() {
+    if (_paused || _disposed || !_inSight) return 0;
+    return thumbsAtOnce(
+      android: _ref.read(librarySourceProvider) == LibrarySource.mediaStore,
+      processors: Platform.numberOfProcessors,
+    );
   }
 
-  /// [key]'s frame is on disk. The grabber is proven: failures held back until now were the
-  /// files' own, and are written down.
-  Future<void> _gotFrame(String key) async {
+  Future<void> _make(String key, LibraryItem item) async {
+    if (_disposed) return;
+    final source = _ref.read(librarySourceProvider);
+    if (_breaker.tripped ||
+        (source == LibrarySource.folders && (_made >= kThumbsPerRun || !Platform.isWindows))) {
+      _runner.clear();
+      return;
+    }
+    await (source == LibrarySource.mediaStore ? _fromSystem(item, key) : _grab(item, key));
+  }
+
+  /// [item]'s frame is on disk under [key]. The grabber is proven: failures held back until
+  /// now were the files' own, and are written down. A frame from before 2.3 has been replaced.
+  Future<void> _gotFrame(String key, LibraryItem item) async {
     final thumbs = _ref.read(libraryThumbsProvider.notifier);
     for (final held in _breaker.succeeded()) {
       await thumbs.markFailed(held);
     }
     await thumbs.markReady(key);
+    await thumbs.dropOld(legacyThumbKey(item));
   }
 
   /// [key]'s video gave no frame: written down once the grabber is known to work, held in
@@ -703,7 +1117,7 @@ class LibraryThumbQueue implements LibraryThumbRequests {
 
   /// Android: the system already has a thumbnail for every MediaStore video.
   Future<void> _fromSystem(LibraryItem item, String key) async {
-    final bytes = await videoThumbnail(item.locator, width: 480);
+    final bytes = await videoThumbnail(item.locator, width: kLibraryFrameWidth);
     if (_disposed) return;
     if (bytes == null) {
       await _noFrame(key);
@@ -713,10 +1127,10 @@ class LibraryThumbQueue implements LibraryThumbRequests {
     final part = File(libraryThumbPartPath(dir, key));
     await part.writeAsBytes(bytes);
     await part.rename(libraryThumbPath(dir, key));
-    await _gotFrame(key);
+    await _gotFrame(key, item);
   }
 
-  /// Windows: one hidden player reads a frame out of the file.
+  /// Windows: a hidden player reads a frame out of the file.
   Future<void> _grab(LibraryItem item, String key) async {
     final dir = await _ref.read(libraryThumbDirProvider.future);
     // An online-only cloud file would be downloaded just to draw its card: leave it alone
@@ -726,17 +1140,28 @@ class LibraryThumbQueue implements LibraryThumbRequests {
     if (await isCloudOnlyFileOffThread(item.locator)) return;
     // A film may have started while Windows was answering: not now.
     if (_disposed || _paused) return;
-    final grabber = _grabber ??= FrameGrabber();
-    final result = await grabber.grab(
-      item.locator,
-      libraryThumbPath(dir, key),
-      partPath: libraryThumbPartPath(dir, key),
-    );
+    // One grabber per frame in hand: a player decodes one file at a time.
+    final FrameGrabber grabber;
+    if (_free.isNotEmpty) {
+      grabber = _free.removeLast();
+    } else {
+      _grabbers.add(grabber = FrameGrabber());
+    }
+    final GrabResult result;
+    try {
+      result = await grabber.grab(
+        item.locator,
+        libraryThumbPath(dir, key),
+        partPath: libraryThumbPartPath(dir, key),
+      );
+    } finally {
+      _free.add(grabber);
+    }
     if (_disposed) return;
     switch (result.outcome) {
       case GrabOutcome.done:
         _made++;
-        await _gotFrame(key);
+        await _gotFrame(key, item);
         final probe = result.probe;
         if (probe != null) {
           _ref.read(deviceLibraryProvider.notifier).applyProbe(item.locator, probe);
@@ -751,8 +1176,10 @@ class LibraryThumbQueue implements LibraryThumbRequests {
 
   void dispose() {
     _disposed = true;
-    _pending.clear();
-    unawaited(_grabber?.dispose());
+    _runner.clear();
+    for (final g in _grabbers) {
+      unawaited(g.dispose());
+    }
   }
 }
 
