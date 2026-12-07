@@ -1,7 +1,9 @@
 // The open film: one PlayerEngine + one ThreadingMachine, wired to the cache, the sidecar
 // writer and the API. The Auditorium appears the moment a film is chosen; libmpv opens the
-// file (PAUSED, at the resume point) while the leader counts, and the film starts when
-// threading is done, skipped, or falls back to "no subtitles".
+// file (PAUSED, at the resume point) while what is on this device is looked up (the file's
+// fingerprint, a subtitle beside it, the cache, its own tracks), and the film starts the
+// moment that is done. It never waits for the network: a search online runs behind the
+// playing film, and what it finds joins in when it arrives.
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Directory, File, Platform;
@@ -11,6 +13,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path/path.dart' as p;
 
 import '../engine/filename.dart';
+import '../engine/folder_prefs.dart';
 import '../engine/hash.dart';
 import '../engine/models/models.dart';
 import '../engine/picture.dart';
@@ -20,6 +23,7 @@ import '../engine/threading.dart';
 import '../platform/audio_focus.dart';
 import '../platform/files.dart';
 import '../platform/library_scan.dart';
+import '../platform/marks.dart';
 import '../platform/pip.dart';
 import '../platform/window.dart';
 import '../player/engine.dart';
@@ -67,6 +71,8 @@ class SessionNotifier extends Notifier<FilmSession?> {
   StreamSubscription<bool>? _completedSub;
   StreamSubscription<String>? _errorSub;
   StreamSubscription<bool>? _playingSub;
+  StreamSubscription<PictureQuality>? _qualitySub;
+  StreamSubscription<Duration>? _trialSub;
 
   /// Android: other apps' music stops while the film plays; a call or unplugged headphones
   /// pause it (see [AudioFocus]).
@@ -81,10 +87,48 @@ class SessionNotifier extends Notifier<FilmSession?> {
   bool _attachSettled = false;
   bool _subtitlesRestored = false;
 
-  /// Subtitles were switched off for this film last time: the automatic search may attach
-  /// what is already on disk, but asks nobody online (and so can never spend a ticket). Any
-  /// search made by hand clears it.
-  bool _searchDeclined = false;
+  /// The film's own search (the one it makes by itself when it opens) has not reported yet.
+  /// It runs behind the playing film and speaks once, in a notice: what it found, or why it
+  /// found nothing. Searches made by hand answer in the subtitle sheet instead.
+  bool _searchUnheard = false;
+
+  /// This film has asked online for subtitles in this showing (by itself, or because the
+  /// viewer searched): the next episode's search is then worth making ahead of time.
+  bool _searchedOnline = false;
+
+  /// Subtitles are off for this film's folder and the film has no choice of its own: whatever
+  /// is attached from disk is switched off again, as for a film that remembers "off".
+  bool _folderSubtitlesOff = false;
+
+  /// How the viewer watches this film's folder (speed, audio and subtitle language), what it
+  /// is stored under (null for a stream, or a phone's video outside the library), and every
+  /// folder's choices, read once a run.
+  FolderPrefs _folder = const FolderPrefs();
+  String? _folderKey;
+  Future<FolderPrefsBook>? _folderBook;
+  Timer? _folderSave;
+
+  /// A speed carried over from the folder's last video, until the film has said so.
+  double? _carriedRate;
+
+  /// When the film was told to play: a notice that follows closely repeats what the opening
+  /// one said (there is only room for one).
+  DateTime? _beganAt;
+  Duration? _saidResume;
+  double? _saidRate;
+
+  /// Several files (or a folder) handed over at once: previous / next / first come from this
+  /// list, in its own order, until the film is closed or something outside it is opened.
+  List<String> _queue = const [];
+
+  /// Whether the film was playing when a scrub began (null: no scrub in progress).
+  bool? _scrubWasPlaying;
+
+  /// This film was opened again without hardware decoding to see whether that plays.
+  bool _softwareTrial = false;
+
+  /// "Picture quality lowered" has been said for this film.
+  bool _qualitySaid = false;
 
   /// The seek bar's preview frames for the open film, made on the first hover (see
   /// [seekPreview]); it goes when the film does.
@@ -179,6 +223,7 @@ class SessionNotifier extends Notifier<FilmSession?> {
     ref.onDispose(() {
       _cancelTimers();
       _prefsSave?.cancel();
+      _folderSave?.cancel();
       _dropPreview();
       _machine?.dispose();
       unawaited(_focus.dispose());
@@ -207,18 +252,30 @@ class SessionNotifier extends Notifier<FilmSession?> {
     _errorSub = null;
     unawaited(_playingSub?.cancel());
     _playingSub = null;
+    unawaited(_qualitySub?.cancel());
+    _qualitySub = null;
+    unawaited(_trialSub?.cancel());
+    _trialSub = null;
     unawaited(_focus.setPlaying(false));
   }
 
   // ───────────────────────────── opening ─────────────────────────────
 
-  /// THE entry point: a picked, dropped, forwarded or "Open URL…" film.
-  Future<void> open(OpenedFile file) {
+  /// THE entry point: a picked, dropped, forwarded or "Open URL…" film. [verified]: the
+  /// caller has just looked and the file is there, so it is not looked for a second time (on
+  /// a sleeping disk or a network share every look is a wait).
+  Future<void> open(OpenedFile file, {bool verified = false}) {
+    mark(Mark.openTap);
+    return _enqueue(file, verified: verified);
+  }
+
+  /// [software]: this one showing runs without hardware decoding, whatever Settings says.
+  Future<void> _enqueue(OpenedFile file, {bool verified = false, bool software = false}) {
     final seq = ++_openSeq;
     _opening++;
     final run = _tail.then((_) async {
       if (seq != _openSeq) return;
-      await _open(file, seq);
+      await _open(file, seq, verified: verified, software: software);
     });
     _tail = run.catchError((Object _) {});
     return run.whenComplete(() => _opening--);
@@ -226,13 +283,59 @@ class SessionNotifier extends Notifier<FilmSession?> {
 
   /// A Lobby card, a command-line argument or an "Open with" URI. A film that has moved or
   /// been deleted (or whose Android grant was revoked) says so, with a way to drop the card.
-  Future<void> openLocator(String locator) async {
+  Future<void> openLocator(String locator) {
+    mark(Mark.openTap);
+    return _openLocator(locator);
+  }
+
+  Future<void> _openLocator(String locator) async {
     final f = await fileFromPath(locator);
     if (f == null) {
       await _missing(locator);
       return;
     }
-    await open(f);
+    await _enqueue(f, verified: true);
+  }
+
+  /// Several files dropped or passed at once, or a folder: the first plays, and previous /
+  /// next / "repeat the folder" walk the list instead of the folder the file lives in, until
+  /// the film is closed. Files stay in the order they were given; a folder gives its videos
+  /// in natural order. One file alone is simply opened.
+  Future<void> openQueue(List<String> locators) async {
+    if (locators.isEmpty) return;
+    mark(Mark.openTap);
+    final listed = await Future.wait(locators.map(_queueEntries));
+    final queue = [for (final part in listed) ...part.videos];
+    if (queue.isEmpty) {
+      if (listed.any((part) => part.folder)) {
+        ref.read(noticeProvider.notifier).show('No videos in that folder.');
+      }
+      return;
+    }
+    _queue = queue.length > 1 ? queue : const [];
+    await _openLocator(queue.first);
+  }
+
+  /// What one handed-over locator adds to the queue: itself, or (a folder) its videos. A
+  /// subtitle file adds nothing. A path that is not there stays in: opening it says so.
+  Future<({List<String> videos, bool folder})> _queueEntries(String locator) async {
+    if (locator.startsWith('content://') || openedFromUrl(locator) != null) {
+      return (videos: [locator], folder: false);
+    }
+    final path = locatorToPath(locator);
+    try {
+      final dir = Directory(path);
+      if (await dir.exists()) {
+        final names = <String>[
+          await for (final e in dir.list(followLinks: false))
+            if (e is File && isVideoFile(e.path)) p.basename(e.path),
+        ];
+        return (videos: [for (final n in naturalOrder(names)) p.join(path, n)], folder: true);
+      }
+    } on Object {
+      // A folder that cannot be listed: treated as a path, and opening it says what is wrong.
+    }
+    return (videos: [if (!isSubtitleFile(path)) path], folder: false);
   }
 
   Future<void> _missing(String locator) async {
@@ -251,30 +354,48 @@ class SessionNotifier extends Notifier<FilmSession?> {
   /// A film replaced by one that could not open leaves no empty Auditorium behind.
   void _lobbyIfEmpty(int seq) {
     if (seq != _openSeq || state != null) return; // a newer open owns the room
+    _queue = const [];
     if (ref.read(roomProvider) == Room.auditorium) {
       ref.read(fullscreenProvider.notifier).set(false);
       ref.read(roomProvider.notifier).go(Room.lobby);
     }
   }
 
-  Future<void> _open(OpenedFile file, int seq) async {
-    if (state != null) await close(toLobby: false);
+  ParsedName? _parsedOf(OpenedFile file) =>
+      file.isRemote || file.isContentUri ? parseName(file.displayName) : parsePath(file.locator);
+
+  Future<void> _open(
+    OpenedFile file,
+    int seq, {
+    bool verified = false,
+    bool software = false,
+  }) async {
+    // The film this one replaces gives up no closing frame: writing a full-size JPEG would
+    // hold this one back, and the frame taken earlier in that film stays.
+    if (state != null) await close(toLobby: false, takeFrame: false);
     PlayerEngine? engine;
     try {
       if (seq != _openSeq) return;
+      // A film from outside the handed-over list ends the list.
+      if (!_queue.contains(file.locator)) _queue = const [];
+      final folders = _folders(); // read alongside the settings; kept after the first film
       final settings = await ref.read(settingsProvider.future);
       if (seq != _openSeq) return;
-      if (!file.isRemote && !file.isContentUri && !await File(file.locator).exists()) {
+      if (!verified && !file.isRemote && !file.isContentUri && !await File(file.locator).exists()) {
         await _missing(file.locator);
         return;
       }
-      final parsed = file.isRemote || file.isContentUri
-          ? parseName(file.displayName)
-          : parsePath(file.locator);
+      final folderKey = _folderKeyFor(file);
+      final folder = (await folders).of(folderKey);
+      if (seq != _openSeq) return;
+      // The folder's languages lead for this film: mpv's own pick of an audio and a subtitle
+      // track, the search and the file beside the film all try them first.
+      final film = _settingsFor(settings, folder);
+      final parsed = _parsedOf(file);
       // The hash (two 64 KiB reads) overlaps the player's start-up; the threading machine
       // reuses the same future, so the file is read once.
       final hashing = file.isRemote ? null : _hashOf(file);
-      final e = engine = PlayerEngine(hwdec: settings.hwdec);
+      final e = engine = PlayerEngine(hwdec: software ? 'no' : settings.hwdec);
       _attachedOnce = false;
       _pausedForOffice = false;
       _resumeKey = null;
@@ -286,22 +407,48 @@ class SessionNotifier extends Notifier<FilmSession?> {
       _prefsTouched = false;
       _attachSettled = false;
       _subtitlesRestored = false;
-      _searchDeclined = false;
+      _searchUnheard = false;
+      _searchedOnline = false;
+      _folderSubtitlesOff = false;
+      _folderKey = folderKey;
+      _folder = folder;
+      _carriedRate = folder.carriedRate;
+      _beganAt = null;
+      _saidResume = null;
+      _saidRate = null;
+      _scrubWasPlaying = null;
+      _softwareTrial = software && settings.hwdec != 'no';
+      _qualitySaid = false;
       _loaded = false;
       _neighboursKnown = false;
       _mediaIdReady = Completer<int>();
-      // The room changes NOW: the player configures behind the house lights.
-      state = FilmSession(file: file, engine: e, parsed: parsed);
+      // The room changes NOW: the player configures behind the house lights. The picture
+      // meets the screen the way the viewer last left it (fit, fill, …), whatever the film.
+      state = FilmSession(
+        file: file,
+        engine: e,
+        parsed: parsed,
+        fit: PictureFit.values.asNameMap()[settings.pictureFit] ?? PictureFit.fit,
+      );
       ref.read(roomProvider.notifier).go(Room.auditorium);
+      mark(Mark.room);
       _watchCompletion(e);
-      await e.configure(settings);
+      unawaited(_noteFolderUsed(folderKey));
+      await e.configure(film);
       if (!_isCurrent(e)) return;
+      // Before the file opens, so not one word is spoken at the wrong speed (mpv keeps its
+      // speed across the load).
+      final rate = folder.carriedRate;
+      if (rate != null) {
+        await e.setRate(rate);
+        if (!_isCurrent(e)) return;
+      }
       await _applyLoop(e);
       if (!_isCurrent(e)) return;
       if (hashing == null) {
-        await _openStream(file, e, settings, parsed);
+        await _openStream(file, e, film, parsed);
       } else {
-        await _openLocal(file, e, settings, parsed, hashing);
+        await _openLocal(file, e, film, parsed, hashing);
       }
     } on Object {
       final e = engine;
@@ -351,12 +498,30 @@ class SessionNotifier extends Notifier<FilmSession?> {
     await _loadResume(hash ?? _locatorKey!);
     if (!_isCurrent(engine)) return;
     unawaited(_startPlayback(engine, file, start: _resumeAt));
-    // Known before the machine starts, so it is in place by the time the search would begin.
-    _searchDeclined = await _subtitlesWereOff(hash ?? _locatorKey!);
+    // Known before the machine starts. A film whose subtitles the viewer already chose (a
+    // track of the file, or none) asks nobody online: what is on disk is still attached, but
+    // no download can land later and replace that choice (nor spend a download). The same
+    // goes for a folder where subtitles were switched off, when the film has no say of its own.
+    final own = await _subtitleChoiceFor(hash ?? _locatorKey!);
     if (!_isCurrent(engine)) return;
+    _folderSubtitlesOff = own == null && _folder.subtitlesOff;
+    final online = searchesByItself(filmChoice: own, folderOff: _folder.subtitlesOff);
     final machine = _machineFor(file, settings, engine, () => hashing);
     _machine = machine;
-    await machine.open(displayName: file.displayName, sizeBytes: file.sizeBytes, parsed: parsed);
+    _searchUnheard = online;
+    // NOT awaited: from here on the machine may be talking to the network for seconds, and
+    // nothing waits for that. Not the film ([_onThreading] starts it the moment the lookup
+    // on this device is over), and not the next open either, which is queued behind this one.
+    unawaited(
+      machine
+          .open(
+            displayName: file.displayName,
+            sizeBytes: file.sizeBytes,
+            parsed: parsed,
+            searchOnline: online,
+          )
+          .then<void>((_) {}, onError: (Object _) {}),
+    );
     unawaited(ref.read(databaseProvider).sweepArtwork());
   }
 
@@ -407,25 +572,8 @@ class SessionNotifier extends Notifier<FilmSession?> {
       onHashKnown: (h) => _recordMedia(file, engine, h),
       onFeatureTitle: (title, year) => _retitle(engine, title, year),
     ).build(hash);
-    late final ThreadingMachine machine;
-    return machine = ThreadingMachine(
-      ports: ThreadingPorts(
-        hash: ports.hash,
-        findExisting: ports.findExisting,
-        // The automatic search of a film whose subtitles were switched off stops HERE, before
-        // any request: the leader ends as "no subtitles" (the sidecar and the cache had their
-        // turn in findExisting). The Booth's searches clear the flag first, so they go through.
-        search: (request) async {
-          if (_searchDeclined && _isCurrent(engine)) {
-            _searchDeclined = false;
-            machine.skip();
-            throw const ThreadingException(ThreadingFailure.noResults);
-          }
-          return ports.search(request);
-        },
-        subdl: ports.subdl,
-        download: ports.download,
-      ),
+    return ThreadingMachine(
+      ports: ports,
       config: ThreadingConfig(
         languages: settings.languages,
         preferHearingImpaired: settings.preferHearingImpaired,
@@ -436,14 +584,14 @@ class SessionNotifier extends Notifier<FilmSession?> {
     );
   }
 
-  /// True when the stored choices for the film under [key] say "subtitles off". Unreadable
-  /// means no: the search runs as it always did.
-  Future<bool> _subtitlesWereOff(MovieHash key) async {
+  /// The subtitle the viewer chose for the film under [key] last time: a track of the file,
+  /// [FilmPrefs.off], or null when nothing was chosen. Unreadable means nothing: the search
+  /// runs as it always did.
+  Future<String?> _subtitleChoiceFor(MovieHash key) async {
     try {
-      final stored = FilmPrefs.fromJson(await ref.read(databaseProvider).filePrefsFor(key));
-      return stored.subtitle == FilmPrefs.off;
+      return FilmPrefs.fromJson(await ref.read(databaseProvider).filePrefsFor(key)).subtitle;
     } on Object {
-      return false;
+      return null;
     }
   }
 
@@ -552,6 +700,8 @@ class SessionNotifier extends Notifier<FilmSession?> {
   /// library). A folder that cannot be listed just has no neighbours.
   Future<({String? previous, String? next, String? first})> _neighbours(OpenedFile file) async {
     const none = (previous: null, next: null, first: null);
+    // Several files handed over at once are their own order, whatever folders they are in.
+    if (_queue.contains(file.locator)) return queueOrder(_queue, file.locator);
     if (file.isRemote) return none;
     try {
       if (!PlayerEngine.isDesktop || file.isContentUri) {
@@ -622,6 +772,90 @@ class SessionNotifier extends Notifier<FilmSession?> {
     }
   }
 
+  // ───────────────────────────── per-folder memory ─────────────────────────────
+
+  /// Every folder's choices: read from the database once, then kept (this notifier is the
+  /// only writer). Never an error: without them a film simply opens the plain way.
+  Future<FolderPrefsBook> _folders() => _folderBook ??= _readFolders();
+
+  Future<FolderPrefsBook> _readFolders() async {
+    try {
+      return FolderPrefsBook.fromJson(await ref.read(databaseProvider).readState(kFolderPrefsKey));
+    } on FormatException {
+      // What is stored is not JSON any more: start again from nothing.
+      return const FolderPrefsBook.empty();
+    } on Object {
+      // The database did not answer. Not kept, so the next film asks again, and nothing is
+      // written meanwhile ([_saveFolders]): a near-empty book must not replace the real one.
+      _folderBook = null;
+      return const FolderPrefsBook.empty();
+    }
+  }
+
+  /// What [file]'s folder is remembered under ([folderKeyOf]). A phone's content:// video
+  /// has no path: its folder is the one the device library files it under.
+  String? _folderKeyFor(OpenedFile file) {
+    if (file.isRemote) return null;
+    String? libraryFolder;
+    if (file.isContentUri) {
+      libraryFolder = ref
+          .read(deviceLibraryProvider)
+          .value
+          ?.items
+          .where((i) => i.locator == file.locator)
+          .firstOrNull
+          ?.folderPath;
+    }
+    return folderKeyOf(file.locator, libraryFolderPath: libraryFolder);
+  }
+
+  /// [settings] with the folder's subtitle and audio languages ahead of its own.
+  Settings _settingsFor(Settings settings, FolderPrefs folder) {
+    final subtitle = folder.subtitleLanguage, audio = folder.audioLanguage;
+    if (subtitle == null && audio == null) return settings;
+    return settings.copyWith(
+      languages: languagesWith(subtitle, settings.languages, max: Settings.maxLanguages),
+      audioLanguages: languagesWith(
+        audio,
+        settings.audioLanguages,
+        max: settings.audioLanguages.length + 1,
+      ),
+    );
+  }
+
+  /// Notes a choice the viewer just made as the way this folder is watched, and saves it once
+  /// the hand is still (the speed slider is one write).
+  void _rememberFolder(FolderPrefs next) {
+    final key = _folderKey;
+    if (key == null || next == _folder) return;
+    _folder = next;
+    _folderSave?.cancel();
+    _folderSave = Timer(kPrefsSaveAfter, () => unawaited(_writeFolder(key, next)));
+  }
+
+  Future<void> _writeFolder(String key, FolderPrefs prefs) =>
+      _saveFolders((book) => book.put(key, prefs, clock.now()));
+
+  /// A folder that is watched counts as used, so it is not the one forgotten when the book
+  /// is full. Written at most once a day per folder.
+  Future<void> _noteFolderUsed(String? key) =>
+      _saveFolders((book) => book.touched(key, clock.now()));
+
+  Future<void> _saveFolders(FolderPrefsBook Function(FolderPrefsBook) change) async {
+    try {
+      final before = await _folders();
+      if (_folderBook == null) return; // it could not be read: see [_readFolders]
+      final after = change(before);
+      if (identical(after, before)) return;
+      _folderBook = Future.value(after);
+      await ref.read(databaseProvider).writeState(kFolderPrefsKey, after.toJson());
+    } on Object {
+      // A choice that could not be saved still holds for this showing.
+    }
+  }
+
+  // ───────────────────────────── per-film memory, read back ─────────────────────────────
+
   /// The audio track and picture the viewer chose for this film last time. A track id is
   /// only applied if mpv still lists it; nothing here may stop the film.
   Future<void> _restorePrefs(PlayerEngine engine) async {
@@ -656,7 +890,8 @@ class SessionNotifier extends Notifier<FilmSession?> {
   Future<void> _restoreSubtitles(PlayerEngine engine) async {
     if (!_prefsLoaded || !_attachSettled || _subtitlesRestored || !_isCurrent(engine)) return;
     _subtitlesRestored = true;
-    final want = _prefs.subtitle;
+    // The film's own choice; without one, "off" when that is how its folder is watched.
+    final want = _prefs.subtitle ?? (_folderSubtitlesOff ? FilmPrefs.off : null);
     final second = _prefs.secondSubtitleId;
     if (want == null && second == null) return;
     try {
@@ -693,8 +928,22 @@ class SessionNotifier extends Notifier<FilmSession?> {
     });
     unawaited(_playingSub?.cancel());
     _playingSub = engine.player.stream.playing.listen((playing) {
+      // The pause that lasts as long as a scrub is not the film stopping: other apps' music
+      // must not start up for it.
+      if (!playing && (_scrubWasPlaying ?? false)) return;
       if (_isCurrent(engine)) unawaited(_focus.setPlaying(playing));
     });
+    // The engine stepped the picture quality down because frames were being dropped: said
+    // once a film, so the viewer knows why the picture changed.
+    unawaited(_qualitySub?.cancel());
+    _qualitySub = engine.qualityLowered.listen((_) {
+      if (!_isCurrent(engine) || _qualitySaid) return;
+      _qualitySaid = true;
+      ref.read(noticeProvider.notifier).show(kQualityLowered);
+    });
+    unawaited(_trialSub?.cancel());
+    _trialSub = null;
+    if (_softwareTrial) _watchSoftwareTrial(engine);
     unawaited(_completedSub?.cancel());
     _completedSub = engine.player.stream.completed.listen((done) {
       if (!_isCurrent(engine)) return;
@@ -711,18 +960,63 @@ class SessionNotifier extends Notifier<FilmSession?> {
     });
   }
 
+  /// A film that would not play was opened again without hardware decoding. Once it has
+  /// really moved (two seconds of film, not just "playing"), offer to keep it that way.
+  void _watchSoftwareTrial(PlayerEngine engine) {
+    Duration? from;
+    _trialSub = engine.player.stream.position.listen((at) {
+      if (at <= Duration.zero) return;
+      final start = from ??= at;
+      if (at - start < const Duration(seconds: 2)) return;
+      unawaited(_trialSub?.cancel());
+      _trialSub = null;
+      _softwareTrial = false;
+      if (!_isCurrent(engine) || state?.error != null) return;
+      ref
+          .read(noticeProvider.notifier)
+          .show(
+            kPlayingInSoftware,
+            actionLabel: 'Keep it off',
+            onAction: () => unawaited(setHardwareDecoding(false)),
+            duration: const Duration(seconds: 10),
+          );
+    });
+  }
+
   /// The film has ended: if its end starts another ([FilmSession.upNextFor]), that one plays
   /// after [kUpNextCountdown] unless the viewer cancels. Seen or unseen, the same timer.
   void _startUpNext(PlayerEngine engine) {
     final cur = state;
     if (cur == null || cur.error != null) return;
-    if (cur.upNextFor(ref.read(settingsValueProvider)) == null) return;
+    final next = cur.upNextFor(ref.read(settingsValueProvider));
+    if (next == null) return;
+    // The countdown is time the next episode's subtitle search can have for nothing: but
+    // only in a folder whose videos do get their subtitles online.
+    if (searchAheadWorthwhile(cur.threading, searchedOnline: _searchedOnline)) {
+      unawaited(_prewarm(next));
+    }
     _upNext?.cancel();
     _upNext = Timer(kUpNextCountdown, () {
       _upNext = null;
       if (_isCurrent(engine)) unawaited(playUpNext());
     });
     state = cur.copyWith(upNextAt: clock.now().add(kUpNextCountdown));
+  }
+
+  /// Asks now what the film at [locator] will ask when it opens (see
+  /// [SubtitlePorts.prewarm]), with the languages its own folder is watched in. A folder
+  /// where subtitles are off asks nothing. Never an error.
+  Future<void> _prewarm(String locator) async {
+    try {
+      final file = await fileFromPath(locator);
+      if (file == null || file.isRemote) return;
+      final folder = (await _folders()).of(_folderKeyFor(file));
+      if (folder.subtitlesOff) return;
+      final settings = _settingsFor(ref.read(settingsValueProvider), folder);
+      await SubtitlePorts.prewarm(ref, file, settings, parsed: _parsedOf(file));
+    } on Object {
+      // The next film searches for itself when it opens.
+    }
   }
 
   /// "Cancel" on the card (or the film moved away from its end): this film stays.
@@ -770,28 +1064,38 @@ class SessionNotifier extends Notifier<FilmSession?> {
     if (now != null && now.engine == engine) state = now.copyWith(title: title);
   }
 
+  /// Every change of the machine's state. What it means for the film is one rule,
+  /// [leaderCue]: the film waits for what is on this device and for nothing else. The moment
+  /// the search goes online the film starts; what the search finds later is attached to the
+  /// playing film and said once ("English subtitles added."), and a search that finds
+  /// nothing says why once, with the way to the subtitle sheet, where its rows, the retry and
+  /// the search by hand are.
   void _onThreading(PlayerEngine engine, ThreadingState t) {
     final cur = state;
     if (cur == null || cur.engine != engine) return;
-    state = cur.copyWith(threading: t);
-    if (t.phase == LeaderPhase.done) {
-      if (!_attachedOnce) {
-        _attachedOnce = true;
-        unawaited(_attach(engine, t.attached, explicit: true));
-      }
-      if (!cur.started) unawaited(_begin(engine));
-      return;
+    final cue = leaderCue(
+      t,
+      started: cur.started,
+      attachedOnce: _attachedOnce,
+      unheard: _searchUnheard,
+    );
+    if (cue.heard) _searchUnheard = false;
+    if (t.phase == LeaderPhase.searching || t.phase == LeaderPhase.downloading) {
+      _searchedOnline = true;
     }
-    // Subtitles never hold the film back. When the automatic search stalls (offline, no key,
-    // no exact match, a timeout) the film starts, one sentence says what happened, and the
-    // machine stays where it stalled: the Booth shows the rows, the retry and the search
-    // while the film plays.
-    final ev = t.event;
-    if (ev is Stalled && !cur.started) {
-      // Nothing was found, but nothing was refused either: an embedded track mpv picked by
-      // itself (a wanted language, or the file's own default) stays on.
-      unawaited(_attach(engine, const NoSubtitle(), explicit: false));
-      unawaited(_begin(engine, stall: ev));
+    // ONE change of state: "searching online" and "started" arrive together, so nothing that
+    // watches the session ever sees a search holding a film that has not begun.
+    state = cur.copyWith(threading: t, started: cue.begin ? true : null);
+    if (t.phase == LeaderPhase.done) _attachedOnce = true;
+    final attach = cue.attach;
+    if (attach != null) unawaited(_attach(engine, attach, explicit: cue.explicit));
+    final stall = cue.stall, added = cue.added;
+    if (cue.begin) {
+      unawaited(_began(engine, cur, stall: stall));
+    } else if (stall != null) {
+      _sayStall(engine, stall);
+    } else if (added != null) {
+      _sayAdded(engine, added);
     }
   }
 
@@ -802,8 +1106,12 @@ class SessionNotifier extends Notifier<FilmSession?> {
       switch (a) {
         case ExternalSubtitle():
           await engine.attachSubtitle(a.path, language: a.language);
+          if (!engine.isDisposed) mark(Mark.subsAttached);
         case EmbeddedSubtitle():
-          if (await engine.whenLoaded()) await engine.selectSubtitle(a.mpvTrackId);
+          if (await engine.whenLoaded()) {
+            await engine.selectSubtitle(a.mpvTrackId);
+            mark(Mark.subsAttached);
+          }
         case NoSubtitle():
           if (explicit) await engine.subtitlesOff();
       }
@@ -818,43 +1126,126 @@ class SessionNotifier extends Notifier<FilmSession?> {
     await _restoreSubtitles(engine);
   }
 
-  /// House lights fully down: the film starts, at the resume point, which a notice offers
-  /// to undo. Started because the subtitle search stalled ([stall]), the notice says that
-  /// instead and opens the Booth, where the search carries on.
-  Future<void> _begin(PlayerEngine engine, {Stalled? stall}) async {
+  /// House lights fully down: the film starts. Does nothing for a film already started.
+  Future<void> _begin(PlayerEngine engine) async {
     final cur = state;
     if (cur == null || cur.engine != engine || cur.started) return;
     state = cur.copyWith(started: true);
-    if (cur.error != null) return; // nothing to play: the "can't play this file" card is up
-    await engine.play();
-    if (!_isCurrent(engine)) return;
+    await _began(engine, cur);
+  }
+
+  /// The film has just been marked started ([was] is the session before that): play, at the
+  /// resume point, and say in ONE notice what the viewer should know about how it starts:
+  /// where it resumed (with the way back to the beginning), a speed carried over from the
+  /// folder's last video (with the way back to normal), and, started because the subtitle
+  /// search stalled at once ([stall]), why there are no subtitles (with the way to the sheet
+  /// where the search carries on).
+  Future<void> _began(PlayerEngine engine, FilmSession was, {Stalled? stall}) async {
+    if (was.error != null) return; // nothing to play: the "can't play this file" card is up
+    mark(Mark.play);
+    // Told to play first; the notice is put up in the same turn, before anything is awaited.
+    // A search that stalls a moment later (no key, offline) then finds the opening notice
+    // already there and takes its words along ([_sayStall]), instead of being overwritten.
+    final playing = engine.play();
+    _sayOpening(engine, stall);
+    await playing;
+  }
+
+  void _sayOpening(PlayerEngine engine, Stalled? stall) {
     final at = _resumeAt;
+    final rate = _carriedRate;
+    _carriedRate = null; // said once
+    _beganAt = clock.now();
+    _saidResume = at;
+    _saidRate = rate;
+    final why = stall == null ? null : _stallSentence(stall);
+    final text = openingSentence(resumedAt: at, carriedRate: rate, stall: why);
+    if (text.isEmpty) return;
     final notice = ref.read(noticeProvider.notifier);
-    var why = stall?.sentence;
-    if (stall?.failure == ThreadingFailure.noApiKey) {
-      if (_noKeySaid) why = null;
-      _noKeySaid = true;
-    }
-    if (why != null && why.isNotEmpty) {
+    if (why != null) {
       notice.show(
-        at == null ? why : 'Resumed at ${shortClock(at)}. $why',
+        text,
         actionLabel: 'Subtitles…',
+        onAction: () => _openSubtitleSheet(engine),
+        duration: const Duration(seconds: 8),
+      );
+    } else if (rate != null) {
+      notice.show(
+        text,
+        actionLabel: 'Normal speed',
         onAction: () {
-          if (_isCurrent(engine)) ref.read(boothOpenProvider.notifier).set(true);
+          if (_isCurrent(engine)) unawaited(setRate(1));
         },
         duration: const Duration(seconds: 8),
       );
-    } else if (at != null) {
+    } else {
       notice.show(
-        'Resumed at ${shortClock(at)}',
+        text,
         actionLabel: 'Start over',
         onAction: () {
           _resumeDeclined = true;
           if (_isCurrent(engine)) unawaited(engine.seekTo(Duration.zero));
         },
-        duration: const Duration(seconds: 6),
+        duration: _openingNoticeFor,
       );
     }
+  }
+
+  void _openSubtitleSheet(PlayerEngine engine) {
+    if (_isCurrent(engine)) ref.read(boothOpenProvider.notifier).set(true);
+  }
+
+  /// A stall's sentence, or null when it should not be said: "add your API key" is said once
+  /// a run, not at every film.
+  String? _stallSentence(Stalled stall) {
+    if (stall.failure == ThreadingFailure.noApiKey) {
+      if (_noKeySaid) return null;
+      _noKeySaid = true;
+    }
+    return stall.sentence.isEmpty ? null : stall.sentence;
+  }
+
+  /// How long after the film began a notice still repeats what the opening one said: the
+  /// time that one would have stayed up.
+  static const Duration _openingNoticeFor = Duration(seconds: 6);
+
+  /// The film's own search stalled behind the playing film: one sentence says why, and its
+  /// action opens the subtitle sheet. It replaces the opening notice when it comes this soon
+  /// after it, so it carries that notice's words along.
+  void _sayStall(PlayerEngine engine, Stalled stall) {
+    if (!_isCurrent(engine) || state?.error != null) return;
+    final why = _stallSentence(stall);
+    if (why == null) return;
+    final began = _beganAt;
+    final fresh = began != null && clock.now().difference(began) < _openingNoticeFor;
+    ref
+        .read(noticeProvider.notifier)
+        .show(
+          openingSentence(
+            resumedAt: fresh && !_resumeDeclined ? _saidResume : null,
+            carriedRate: fresh ? _saidRate : null,
+            stall: why,
+          ),
+          actionLabel: 'Subtitles…',
+          onAction: () => _openSubtitleSheet(engine),
+          duration: const Duration(seconds: 8),
+        );
+  }
+
+  /// The film's own search found its subtitles after the film had started: they are on now,
+  /// and one tap takes them off again.
+  void _sayAdded(PlayerEngine engine, ExternalSubtitle added) {
+    if (!_isCurrent(engine) || state?.error != null) return;
+    ref
+        .read(noticeProvider.notifier)
+        .show(
+          subtitlesAddedSentence(added.language),
+          actionLabel: 'Off',
+          onAction: () {
+            if (_isCurrent(engine)) unawaited(subtitlesOff());
+          },
+          duration: const Duration(seconds: 6),
+        );
   }
 
   // ───────────────────────────── controls ─────────────────────────────
@@ -890,7 +1281,33 @@ class SessionNotifier extends Notifier<FilmSession?> {
     final engine = state?.engine;
     if (engine == null) return;
     _remember(_prefs.copyWith(audioId: id));
+    // Its language is how the rest of the folder is listened to (an untagged track says
+    // nothing about that).
+    final language = shortLanguage(
+      engine.snapshot.audioTracks.where((t) => t.id == id).firstOrNull?.language,
+    );
+    if (language != null) _rememberFolder(_folder.copyWith(audioLanguage: language));
     await engine.selectAudio(id);
+  }
+
+  /// The speed menu, `[` / `]` and the fine slider: applied now, and the speed the next video
+  /// of this folder opens at (normal speed is remembered as nothing at all).
+  Future<void> setRate(double rate) async {
+    final engine = state?.engine;
+    if (engine == null) return;
+    final value = rate.clamp(kMinSpeed, kMaxSpeed).toDouble();
+    _carriedRate = null;
+    _saidRate = null;
+    _rememberFolder(_folder.withRate(value));
+    await engine.setRate(value);
+  }
+
+  /// The viewer chose the film's subtitles by hand. A result of the film's own search that
+  /// lands afterwards is kept (the subtitle menu offers it) but no longer switched on over
+  /// that choice, and the folder's "off" no longer applies to this film.
+  void _subtitleChosenByHand() {
+    _folderSubtitlesOff = false;
+    if (state?.started ?? false) _attachedOnce = true;
   }
 
   /// An explicit subtitle choice. Only a track of the film itself can be remembered: a loaded
@@ -898,8 +1315,14 @@ class SessionNotifier extends Notifier<FilmSession?> {
   Future<void> selectSubtitle(String id) async {
     final engine = state?.engine;
     if (engine == null) return;
+    _subtitleChosenByHand();
     _remember(
       engine.isExternal(id) ? _prefs.copyWith(clearSubtitle: true) : _prefs.copyWith(subtitle: id),
+    );
+    // Its language leads in this folder from now on. A track that names no language only
+    // ends a folder-wide "off": the viewer does want subtitles here.
+    _rememberSubtitleLanguage(
+      engine.snapshot.subtitleTracks.where((t) => t.id == id).firstOrNull?.language,
     );
     // The same track twice (bottom and top) helps nobody.
     if (engine.snapshot.secondarySubtitleId == id) await setSecondSubtitle(null);
@@ -909,7 +1332,9 @@ class SessionNotifier extends Notifier<FilmSession?> {
   Future<void> subtitlesOff() async {
     final engine = state?.engine;
     if (engine == null) return;
+    _subtitleChosenByHand();
     _remember(_prefs.copyWith(subtitle: FilmPrefs.off));
+    _rememberFolder(_folder.copyWith(subtitle: FolderPrefs.off));
     await engine.subtitlesOff();
   }
 
@@ -918,8 +1343,21 @@ class SessionNotifier extends Notifier<FilmSession?> {
     final cur = state;
     final a = cur?.threading.attached;
     if (cur == null || a is! ExternalSubtitle) return;
+    _subtitleChosenByHand();
     _remember(_prefs.copyWith(clearSubtitle: true));
+    _rememberSubtitleLanguage(a.language);
     await cur.engine.attachSubtitle(a.path, language: a.language);
+  }
+
+  /// A subtitle in [language] was chosen: the folder's later videos look for that language
+  /// first (and a folder-wide "off" is over).
+  void _rememberSubtitleLanguage(String? language) {
+    final short = shortLanguage(language);
+    if (short != null) {
+      _rememberFolder(_folder.copyWith(subtitle: short));
+    } else if (_folder.subtitlesOff) {
+      _rememberFolder(_folder.copyWith(clearSubtitle: true));
+    }
   }
 
   /// A second text subtitle at the top of the picture, or null for none.
@@ -963,14 +1401,17 @@ class SessionNotifier extends Notifier<FilmSession?> {
   /// A print picked by hand is a new choice: a remembered "off" or embedded track gives way.
   Future<void> pick(ScoredCandidate c) async {
     _attachedOnce = false;
-    _searchDeclined = false;
+    _searchUnheard = false;
+    _folderSubtitlesOff = false;
     _remember(_prefs.copyWith(clearSubtitle: true));
+    _rememberSubtitleLanguage(c.candidate.language);
     await _machine?.pick(c);
   }
 
   Future<void> findAnother(String query) async {
     _attachedOnce = false;
-    _searchDeclined = false;
+    _searchUnheard = false;
+    _folderSubtitlesOff = false;
     _remember(_prefs.copyWith(clearSubtitle: true));
     final m = _machine;
     final cur = state;
@@ -984,25 +1425,28 @@ class SessionNotifier extends Notifier<FilmSession?> {
     }
   }
 
-  void skipSubtitles() => _machine?.skip();
+  void skipSubtitles() {
+    _searchUnheard = false;
+    _machine?.skip();
+  }
 
   /// The Booth's fallback rows while the film plays. Each one may end in a new subtitle, so
   /// each one re-arms the attach (like [pick] and [findAnother]).
   Future<void> retrySubtitles() async {
     _attachedOnce = false;
-    _searchDeclined = false;
+    _searchUnheard = false;
     await _machine?.retry();
   }
 
   Future<void> searchByFilename() async {
     _attachedOnce = false;
-    _searchDeclined = false;
+    _searchUnheard = false;
     await _machine?.filenameSearch();
   }
 
   Future<void> searchSubdl() async {
     _attachedOnce = false;
-    _searchDeclined = false;
+    _searchUnheard = false;
     await _machine?.subdlSearch();
   }
 
@@ -1010,7 +1454,9 @@ class SessionNotifier extends Notifier<FilmSession?> {
   Future<void> loadSubtitleFile(String path) async {
     final engine = state?.engine;
     if (engine == null) return;
+    _subtitleChosenByHand();
     _remember(_prefs.copyWith(clearSubtitle: true));
+    if (_folder.subtitlesOff) _rememberFolder(_folder.copyWith(clearSubtitle: true));
     await engine.attachSubtitle(path, title: p.basename(path));
     ref.read(noticeProvider.notifier).show('Subtitles loaded: ${p.basename(path)}');
   }
@@ -1046,9 +1492,77 @@ class SessionNotifier extends Notifier<FilmSession?> {
     }
   }
 
+  /// How the picture meets the screen: for this film now, and for every film after it
+  /// (someone who pinches to "Fill" on a tall phone wants it at the next episode too).
   void setFit(PictureFit fit) {
     final cur = state;
     if (cur != null) state = cur.copyWith(fit: fit);
+    if (ref.read(settingsProvider).value?.pictureFit == fit.name) return;
+    unawaited(_editSettings((s) => s.copyWith(pictureFit: fit.name)));
+  }
+
+  Future<void> _editSettings(Settings Function(Settings) change) async {
+    try {
+      await ref.read(settingsProvider.notifier).edit(change);
+    } on Object {
+      // A setting that could not be saved still holds for this showing.
+    }
+  }
+
+  // ───────────────────────────── scrubbing ─────────────────────────────
+
+  /// A finger (or the mouse) took hold of the seek bar, or began a swipe across the picture:
+  /// the film pauses for as long as it is held, so the pictures it passes are seen and not
+  /// heard. A stream is left alone: every jump would be a new request, so it is sought once,
+  /// on release ([scrubEnd]).
+  void scrubStart() {
+    final cur = state;
+    if (cur == null || cur.file.isRemote || cur.engine.isDisposed) return;
+    if (_scrubWasPlaying != null) return; // already held
+    final playing = cur.engine.player.state.playing;
+    _scrubWasPlaying = playing;
+    if (playing) unawaited(cur.engine.pause());
+  }
+
+  /// The hand moved to [to]: the picture follows it, by keyframe (the engine keeps to a few
+  /// a second, the latest place winning).
+  void scrub(Duration to) {
+    final cur = state;
+    if (cur == null || cur.file.isRemote || cur.engine.isDisposed) return;
+    if (_scrubWasPlaying == null) scrubStart();
+    unawaited(cur.engine.scrubTo(to));
+  }
+
+  /// The hand let go at [to]: the film lands there exactly, and plays on if it was playing
+  /// when the scrub began.
+  Future<void> scrubEnd(Duration to) async {
+    final engine = state?.engine;
+    final wasPlaying = _scrubWasPlaying ?? false;
+    _scrubWasPlaying = null;
+    if (engine == null || engine.isDisposed) return;
+    await engine.seekTo(to);
+    if (wasPlaying && _isCurrent(engine)) await engine.play();
+  }
+
+  // ───────────────────────────── hardware decoding ─────────────────────────────
+
+  /// The switch in the player's Picture menu: applied to the open film at once, and saved as
+  /// the setting for every film after it.
+  Future<void> setHardwareDecoding(bool on) async {
+    final engine = state?.engine;
+    _softwareTrial = false;
+    if (engine != null && !engine.isDisposed) await engine.setHwdec(on);
+    await _editSettings((s) => s.copyWith(hwdec: on ? 'auto-safe' : 'no'));
+  }
+
+  /// "Try without hardware decoding" on the card for a film that would not play: the same
+  /// file again, decoded in software for this showing only. Settings are not touched; if the
+  /// film then plays, a notice offers to keep it off ([_watchSoftwareTrial]).
+  Future<void> retryWithoutHardwareDecoding() async {
+    final cur = state;
+    if (cur == null) return;
+    mark(Mark.openTap);
+    await _enqueue(cur.file, software: true);
   }
 
   void setSleep(SleepTimer t) {
@@ -1197,6 +1711,11 @@ class SessionNotifier extends Notifier<FilmSession?> {
       _prefsSave?.cancel();
       await _writePrefs(key, _prefs);
     }
+    final folderKey = _folderKey;
+    if (folderKey != null && (_folderSave?.isActive ?? false)) {
+      _folderSave?.cancel();
+      await _writeFolder(folderKey, _folder);
+    }
     await _saveResume();
   }
 
@@ -1223,15 +1742,32 @@ class SessionNotifier extends Notifier<FilmSession?> {
 
   /// House lights up: the room changes at once; the resume point, the Lobby frame and the
   /// player's disposal follow behind it.
-  Future<void> close({bool toLobby = true}) async {
+  ///
+  /// [takeFrame] false: the frame on screen is not kept as the film's Home picture. That is
+  /// how a film is closed when another takes its place at once (the next episode must not
+  /// wait for a JPEG of this one's credits). The closing credits are never kept either
+  /// ([closingFrameWanted]): the frame taken earlier in the film stays.
+  Future<void> close({bool toLobby = true, bool takeFrame = true}) async {
     final cur = state;
+    if (toLobby && cur != null) mark(Mark.closeTap);
     _cancelTimers();
     _dropPreview();
     _machine?.dispose();
     _machine = null;
+    _scrubWasPlaying = null;
+    if (toLobby) _queue = const []; // the list goes with the film
     if (cur == null) return;
     // Read everything from the player BEFORE the room changes; write it after.
     final resume = _saveResume(cur);
+    final at = cur.engine.isDisposed ? null : cur.engine.snapshot;
+    final frame =
+        at != null &&
+        cur.started &&
+        cur.error == null &&
+        closingFrameWanted(replaced: !takeFrame, position: at.position, duration: at.duration);
+    final folderKey = _folderKey;
+    final folder = (_folderSave?.isActive ?? false) ? _folder : null;
+    _folderSave?.cancel();
     final volume = (_volumeSave?.isActive ?? false) ? cur.engine.player.state.volume : null;
     _volumeSave?.cancel();
     final prefsKey = _locatorKey ?? cur.threading.hash ?? _resumeKey;
@@ -1248,7 +1784,8 @@ class SessionNotifier extends Notifier<FilmSession?> {
     try {
       await resume;
       if (prefs != null && prefsKey != null) await _writePrefs(prefsKey, prefs);
-      if (cur.started && cur.error == null) await _grabThumbnail(cur);
+      if (folder != null && folderKey != null) await _writeFolder(folderKey, folder);
+      if (frame) await _grabThumbnail(cur);
       if (volume != null) await _persistVolume(volume);
     } on Object {
       // The film is closing either way.

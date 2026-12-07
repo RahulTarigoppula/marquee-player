@@ -624,7 +624,7 @@ void main() {
         (label: 'Video bitrate', value: '18.4 Mbps'),
         (label: 'Decoder', value: 'Hardware (d3d11va)'),
         (label: 'Dropped frames', value: '3 display · 0 decoder'),
-        (label: 'Colour', value: 'bt.2020 · pq (HDR)'),
+        (label: 'Colour', value: 'bt.2020 · pq (HDR, shown as SDR)'),
         (label: 'Audio', value: 'eac3 · 6 ch · 48 kHz'),
         (label: 'Audio bitrate', value: '640 kbps'),
         (label: 'File', value: 'matroska,webm · 4.37 GB'),

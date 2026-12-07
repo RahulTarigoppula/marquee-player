@@ -3,7 +3,7 @@
 // "subtitles" and "Settings", the words on the screens it points to.
 import 'models/leader.dart';
 import 'models/subtitles.dart';
-import 'playback.dart' show kIso639_2;
+import 'playback.dart' show kIso639_2, shortClock, speedLabel;
 import 'tickets.dart';
 
 /// The sign-in token stopped working (a 401).
@@ -14,6 +14,37 @@ const String kPickASubtitle = 'No exact match for this file. Pick the subtitles 
 
 /// libmpv could not open or decode the file. The card that shows it adds the file's name.
 const String kCannotPlay = "Marquee can't play this file.";
+
+/// The picture was asking more of this device than it could give, and was stepped down.
+const String kQualityLowered = 'Picture quality lowered to keep playback smooth.';
+
+/// A film that would not play with hardware decoding plays without it.
+const String kPlayingInSoftware = 'Playing without hardware decoding.';
+
+/// What the film says as it starts, in ONE notice (there is room for one): where it resumed,
+/// a speed carried over from the last video of the folder, and why there are no subtitles.
+/// Empty when there is nothing to say.
+String openingSentence({Duration? resumedAt, double? carriedRate, String? stall}) {
+  final why = stall == null || stall.isEmpty ? null : stall;
+  final alone = why == null && carriedRate == null;
+  return [
+    // "Resumed at 12:03" stands alone as it always has; in company it is a sentence.
+    if (resumedAt != null) 'Resumed at ${shortClock(resumedAt)}${alone ? '' : '.'}',
+    if (carriedRate != null) carriedSpeedSentence(carriedRate),
+    ?why,
+  ].join(' ');
+}
+
+/// A speed the viewer set on an earlier video of this folder, said once so that nobody
+/// wonders why everyone talks fast: `Playing at 1.5×.`
+String carriedSpeedSentence(double rate) => 'Playing at ${speedLabel(rate)}.';
+
+/// Subtitles the search found after the film had started: `English subtitles added.`
+String subtitlesAddedSentence(String? language) {
+  final code = language?.trim().toLowerCase() ?? '';
+  if (code.isEmpty || code == 'und') return 'Subtitles added.';
+  return '${languageName(code)} subtitles added.';
+}
 
 String sentenceFor(ThreadingFailure f, {int? retryAfterSeconds}) => switch (f) {
   ThreadingFailure.fileTooSmall => '',

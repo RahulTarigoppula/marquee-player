@@ -9,6 +9,7 @@ import 'app.dart';
 import 'db/database.dart';
 import 'db/open.dart';
 import 'platform/files.dart';
+import 'platform/marks.dart';
 import 'platform/pip.dart';
 import 'platform/window.dart';
 import 'player/engine.dart';
@@ -18,7 +19,9 @@ import 'state/session.dart';
 /// Cold start, in order of what the eye needs: the Lobby's first frame, then everything else.
 /// Nothing that the first frame does not draw is awaited before it.
 Future<void> main(List<String> args) async {
+  mark(Mark.main);
   final binding = WidgetsFlutterBinding.ensureInitialized();
+  unawaited(binding.waitUntilFirstFrameRasterized.then((_) => mark(Mark.firstFrame)));
   // Opens on a background isolate; the first query (the window bounds) waits for it.
   final db = MarqueeDatabase(openMarqueeDatabase());
   final container = ProviderContainer(overrides: [databaseProvider.overrideWithValue(db)]);
@@ -57,8 +60,17 @@ Future<void> main(List<String> args) async {
 
   final session = container.read(sessionProvider.notifier);
   // `marquee.exe "D:\films\x.mkv"` or Android "Open with" plays without passing the Lobby.
-  final initial = args.where((a) => !a.startsWith('-')).firstOrNull ?? await initialIntentUri();
-  if (initial != null) unawaited(session.openLocator(initial));
+  // Several files (or a folder) play the first and keep the rest as its previous and next.
+  final files = [
+    for (final a in args)
+      if (!a.startsWith('-')) a,
+  ];
+  if (files.isNotEmpty) {
+    unawaited(session.openQueue(files));
+  } else {
+    final initial = await initialIntentUri();
+    if (initial != null) unawaited(session.openLocator(initial));
+  }
   onNewIntentUri((uri) => unawaited(session.openLocator(uri)));
   // A second launch on Windows hands its file to this window (windows/runner single instance).
   onSecondInstance((path) {

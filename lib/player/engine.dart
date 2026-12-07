@@ -5,15 +5,22 @@ import 'dart:io' show Directory, File, FileSystemEntityType, Platform;
 import 'dart:typed_data';
 
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:path/path.dart' as p;
 
 import '../engine/audio_fx.dart';
+import '../engine/emit_throttle.dart';
 import '../engine/models/media.dart';
 import '../engine/models/settings.dart';
 import '../engine/picture.dart';
+import '../engine/picture_quality.dart';
 import '../engine/playback.dart';
+import '../engine/seek_plan.dart';
+import '../engine/sub_text.dart';
+import '../platform/marks.dart';
+import 'output_size.dart';
 
 const Duration kStreamThrottle = Duration(milliseconds: 100); // 10 Hz, never 60
 
@@ -83,9 +90,26 @@ class PlayerEngine {
   late final VideoController controller;
   final _state = StreamController<PlaybackState>.broadcast();
   final _subs = <StreamSubscription<Object?>>[];
-  Timer? _throttle;
-  bool _dirty = false;
   bool _disposed = false;
+
+  /// When snapshots go out (see [EmitThrottle]): the first change at once, position ticks at
+  /// most one per [kStreamThrottle], and what the viewer did with their hand immediately.
+  late final _emit = EmitThrottle(kStreamThrottle, () {
+    if (!_disposed) _state.add(snapshot);
+  });
+
+  /// Which seeks mpv is sent (see [SeekPlanner]), and the place the viewer asked for until
+  /// mpv is there.
+  late final _seek = SeekPlanner(
+    send: (command) => _seekSent = _sendSeek(command),
+    position: () => player.state.position,
+    duration: () => player.state.duration,
+    paused: () => !player.state.playing,
+    onPending: _flush,
+    onIssued: () => mark(Mark.seekIssued),
+    onLanded: () => mark(Mark.seekLanded),
+  );
+  Future<void> _seekSent = Future.value();
   String? _lastError;
   String? _aid;
   String? _sid;
@@ -102,9 +126,22 @@ class PlayerEngine {
   /// same file selects the existing track instead of adding a duplicate.
   final _external = <String, String>{};
 
-  /// Android only: the text subtitle is drawn by Flutter (system fonts) instead of libass,
-  /// which only knows the one bundled Noto Sans and shows tofu for Arabic, Hindi, CJK, …
+  /// Android only: the selected subtitle is drawn by Flutter instead of libass. That is every
+  /// plain text subtitle (libass draws into a surface the size of the film, so its text is
+  /// soft on a phone; Flutter draws at the screen's resolution), and any text in a script the
+  /// one bundled font cannot draw (libass shows tofu for Arabic, Hindi, CJK, …). The rule is
+  /// [subtitleDrawnByFlutter]; styled (ASS) and picture subtitles stay with mpv.
   final systemFontSubtitles = EngineFlag();
+
+  /// This film has shown text the bundled font cannot draw. It stays true for the film: a
+  /// track that needed the phone's fonts once will need them again.
+  bool _otherScript = false;
+
+  /// mpv's `sub-text-ass` for the primary subtitle; null until this libmpv reports one.
+  String? _assText;
+  SubtitleCue _cue = SubtitleCue.empty;
+  final _cues = StreamController<SubtitleCue>.broadcast();
+  String? _subVisibility;
 
   /// Loads libmpv (a large native library) once. main() calls it after the first frame so
   /// the Lobby never waits for it; the first film calls it too, in case it comes sooner.
@@ -129,7 +166,9 @@ class PlayerEngine {
     );
   }
 
-  PlayerEngine({String hwdec = 'auto-safe'}) : player = _newPlayer() {
+  PlayerEngine({String hwdec = 'auto-safe'})
+    : player = _newPlayer(),
+      _softwareOutput = hwdec == 'no' {
     controller = VideoController(
       player,
       configuration: VideoControllerConfiguration(
@@ -144,32 +183,58 @@ class PlayerEngine {
     // wait for ever. A warm-up frame runs whatever the lifecycle says.
     final scheduler = SchedulerBinding.instance;
     if (!scheduler.framesEnabled) scheduler.scheduleWarmUpFrame();
+    unawaited(
+      controller.waitUntilFirstFrameRendered.then((_) {
+        if (!_disposed) mark(Mark.firstPicture);
+      }, onError: (Object _) {}),
+    );
     final s = player.stream;
-    for (final stream in <Stream<Object?>>[
-      s.position,
-      s.duration,
-      s.buffer,
-      s.playing,
-      s.buffering,
-      s.completed,
-      s.rate,
-      s.volume,
-      s.tracks,
-      s.width,
-      s.height,
-    ]) {
+    for (final stream in <Stream<Object?>>[s.duration, s.buffer, s.buffering, s.width, s.height]) {
       _subs.add(stream.listen((_) => _markDirty()));
     }
+    _subs.add(
+      s.position.listen((at) {
+        _seek.positionEvent(at);
+        _markDirty();
+      }),
+    );
+    // What follows a key or a tap is shown in the same frame, not at the next tick.
+    for (final stream in <Stream<Object?>>[s.completed, s.rate]) {
+      _subs.add(stream.listen((_) => _flush()));
+    }
+    _subs.add(
+      s.playing.listen((_) {
+        _watchDrops();
+        _checkOutputSoon();
+        _flush();
+      }),
+    );
+    _subs.add(
+      s.volume.listen((v) {
+        final asked = _volumeAsked;
+        if (asked != null && (v - asked).abs() < 0.5) _forgetVolumeAsked();
+        _flush();
+      }),
+    );
+    _subs.add(
+      s.tracks.listen((_) {
+        // The selected subtitle's format is only known once mpv has listed it.
+        unawaited(_syncSubtitleVisibility());
+        _markDirty();
+      }),
+    );
     _subs.add(s.error.listen((e) => _lastError = e));
     if (Platform.isAndroid) {
       _subs.add(
         s.subtitle.listen((lines) {
-          if (!systemFontSubtitles.value && needsSystemFonts(lines.join('\n'))) {
-            unawaited(_useSystemFonts(true));
+          if (!_otherScript && lines.isNotEmpty && needsSystemFonts(lines.first)) {
+            unawaited(_noteOtherScript());
           }
+          _syncCue();
         }),
       );
     }
+    if (Platform.isWindows) controller.rect.addListener(_onOutputRect);
   }
 
   Stream<PlaybackState> get states => _state.stream;
@@ -178,14 +243,15 @@ class PlayerEngine {
     final st = player.state;
     _syncTracks(st.tracks);
     return PlaybackState(
-      position: st.position,
+      // The place and the volume the viewer just asked for, until mpv reports them itself.
+      position: _seek.pending ?? st.position,
       duration: st.duration,
       buffer: st.buffer,
       playing: st.playing,
       buffering: st.buffering,
       completed: st.completed,
       rate: st.rate,
-      volume: st.volume,
+      volume: _volumeAsked ?? st.volume,
       muted: _muted,
       audioTracks: _audioTracks,
       subtitleTracks: _subtitleTracks,
@@ -212,17 +278,13 @@ class PlayerEngine {
     _subtitleTracks = List.unmodifiable(tracks.subtitle.where((t) => real(t.id)));
   }
 
-  /// At most one snapshot per [kStreamThrottle], and none at all while nothing changes (a
-  /// paused film has no timer running).
-  void _markDirty() {
-    _dirty = true;
-    _throttle ??= Timer(kStreamThrottle, () {
-      _throttle = null;
-      if (!_dirty || _disposed) return;
-      _dirty = false;
-      _state.add(snapshot);
-    });
-  }
+  /// Something changed: a snapshot now if none went out in the last [kStreamThrottle], else
+  /// one at the end of that window. None at all while nothing changes (a paused film has no
+  /// timer running).
+  void _markDirty() => _emit.mark();
+
+  /// The viewer did something: the snapshot goes out now.
+  void _flush() => _emit.flush();
 
   NativePlayer? get _native =>
       player.platform is NativePlayer ? player.platform as NativePlayer : null;
@@ -279,6 +341,11 @@ class PlayerEngine {
       await _set('sub-font', 'Noto Sans');
     }
     await applySubtitleStyle(s);
+    // media_kit turns this off for every player. On (mpv's own default), the decoder may skip
+    // frames nothing depends on while it runs up to the target of an exact seek. Windows only:
+    // what a phone's hardware decoder does with it is not known, so it keeps media_kit's value.
+    if (Platform.isWindows) await _set('hr-seek-framedrop', 'yes');
+    await applyPictureQuality(s.pictureQuality);
     try {
       await n.observeProperty('aid', (v) async {
         _aid = v;
@@ -297,6 +364,14 @@ class PlayerEngine {
         _muted = v == 'yes';
         _markDirty();
       });
+      // mpv says when a seek starts and when its frame is on screen.
+      await n.observeProperty('seeking', (_) => _checkLanded());
+      if (Platform.isAndroid) {
+        await n.observeProperty('sub-text-ass', (v) async {
+          _assText = v;
+          _syncCue();
+        });
+      }
     } on Object {
       // Observing twice (a second configure) is harmless.
     }
@@ -315,6 +390,7 @@ class PlayerEngine {
       await _set('cache', 'auto');
       await _set('cache-on-disk', 'no');
     }
+    _seek.remote = !local;
     await player.open(Media(locator, start: start), play: play);
   }
 
@@ -323,19 +399,30 @@ class PlayerEngine {
   /// until then. False on timeout or when the engine is disposed first.
   Future<bool> whenLoaded({Duration timeout = const Duration(seconds: 10)}) async {
     if (_disposed) return false;
-    if (player.state.duration > Duration.zero) return true;
+    if (player.state.duration > Duration.zero) return _loaded(true);
     try {
       await player.stream.duration.firstWhere((d) => d > Duration.zero).timeout(timeout);
-      return !_disposed;
+      return _loaded(!_disposed);
     } on Object {
       // Timed out, or the stream closed because the player was disposed. A live stream never
       // has a length: it counts as loaded once mpv lists its tracks ("auto" and "no" are
       // always there, so more than two means real ones).
       if (_disposed) return false;
       final t = player.state.tracks;
-      return t.video.length > 2 || t.audio.length > 2;
+      return _loaded(t.video.length > 2 || t.audio.length > 2);
     }
   }
+
+  /// The first time the film is known to have loaded is a timing mark.
+  bool _loaded(bool yes) {
+    if (yes && !_loadMarked) {
+      _loadMarked = true;
+      mark(Mark.fileLoaded);
+    }
+    return yes;
+  }
+
+  bool _loadMarked = false;
 
   // ───────────────────────────── transport ─────────────────────────────
 
@@ -351,23 +438,77 @@ class PlayerEngine {
     if (!_disposed) await player.playOrPause();
   }
 
-  /// Absolute seek, clamped to the film.
+  /// Absolute seek, clamped to the film (one second short of its end): exact, for the seek
+  /// bar let go, a chapter, a percent key, the resume point. The snapshot shows the target at
+  /// once.
   Future<void> seekTo(Duration target) async {
     if (_disposed) return;
-    await player.seek(clampSeek(target, player.state.duration));
+    _seek.seekTo(target);
+    await _seekSent;
   }
 
-  /// Relative seek for buttons, double-taps and (held) arrow keys: mpv coalesces queued
-  /// relative seeks, so a held key accumulates instead of re-seeking from a stale position.
+  /// A jump for buttons, double-taps and (held) arrow keys. The picture goes to the keyframe
+  /// before the target at once and lands exactly [kSeekSettle] after the last jump of a run,
+  /// so five quick taps are one exact seek, not five (see [SeekPlanner]). The jumps add up
+  /// from the place asked for last, never from a stale position. A film read over the network
+  /// gets the one exact seek only.
   Future<void> seekBy(Duration delta) async {
     if (_disposed) return;
-    final st = player.state;
-    final target = st.position + delta;
-    if (st.duration > Duration.zero && target >= st.duration - const Duration(seconds: 1)) {
-      await seekTo(target); // clamps one second short of the end
-      return;
+    _seek.seekBy(delta);
+    await _seekSent;
+  }
+
+  /// The picture under a finger that is still dragging along the film: a keyframe seek through
+  /// the same queue as [seekBy] (one in flight, the latest target wins, at most about ten a
+  /// second). It neither pauses nor resumes, and it does not land exactly: the caller pauses
+  /// for the drag if it wants silence, and ends the drag with [seekTo]. Nothing happens for a
+  /// film read over the network, where every seek is a new request.
+  Future<void> scrubTo(Duration target) async {
+    if (_disposed) return;
+    _seek.scrubTo(target);
+    await _seekSent;
+  }
+
+  Future<void> _sendSeek(SeekCommand command) async {
+    _jumped = true;
+    if (_disposed) return;
+    final ticket = ++_seekTicket;
+    if (command.kind == SeekKind.keyframe) {
+      await _command(command.mpv);
+    } else {
+      // Through media_kit's own seek: under its `hr-seek=yes` that is the same exact seek,
+      // and it also takes back "completed", so a film stepped back from its end plays on from
+      // there instead of from the start.
+      try {
+        await player.seek(command.target);
+      } on Object {
+        // Disposed in between.
+      }
     }
-    await _command(['seek', (delta.inMilliseconds / 1000).toStringAsFixed(3), 'relative']);
+    if (ticket != _seekTicket) return;
+    _seekTaken = ticket;
+    // A quick seek may have started and ended before mpv's answer got here.
+    await _checkLanded();
+  }
+
+  /// Counts the seeks sent; [_seekTaken] is the last one mpv has answered.
+  int _seekTicket = 0;
+  int _seekTaken = 0;
+
+  /// Tells the planner when the seek it sent has its frame on screen, and where that frame
+  /// is (asked now: media_kit's own position may still be the one before).
+  ///
+  /// "Not seeking" only means something once mpv has taken the command: until then it is the
+  /// state from before the seek, and believing it would release the queue while the decoder
+  /// is still busy. mpv answers a command before it reads any later question, so a "no" read
+  /// after the answer is about this seek.
+  Future<void> _checkLanded() async {
+    if (_disposed || _seekTaken != _seekTicket) return;
+    final ticket = _seekTicket;
+    if (await property('seeking') != 'no') return;
+    final at = double.tryParse(await property('time-pos') ?? '');
+    if (ticket != _seekTicket) return;
+    _seek.landed(at == null ? player.state.position : Duration(microseconds: (at * 1e6).round()));
   }
 
   Future<void> setRate(double rate) async {
@@ -379,13 +520,32 @@ class PlayerEngine {
 
   Future<void> setVolume(double v) async {
     if (_disposed) return;
-    await player.setVolume(v.clamp(0, Settings.maxVolume).toDouble());
+    final to = v.clamp(0, Settings.maxVolume).toDouble();
+    // mpv reports the new volume an event later, and during a drag it reports the steps
+    // already left behind: the slider is shown what was asked for until mpv says the same.
+    _volumeAsked = to;
+    _volumeHold?.cancel();
+    _volumeHold = Timer(const Duration(seconds: 1), () {
+      _forgetVolumeAsked();
+      if (!_disposed) _flush();
+    });
+    _flush();
+    await player.setVolume(to);
     if (_muted && v > 0) await setMuted(false);
+  }
+
+  double? _volumeAsked;
+  Timer? _volumeHold;
+
+  void _forgetVolumeAsked() {
+    _volumeAsked = null;
+    _volumeHold?.cancel();
+    _volumeHold = null;
   }
 
   Future<void> setMuted(bool muted) async {
     _muted = muted;
-    _markDirty();
+    if (!_disposed) _flush();
     await _set('mute', muted ? 'yes' : 'no');
   }
 
@@ -400,7 +560,7 @@ class PlayerEngine {
   Future<void> selectSubtitle(String id) async {
     await _set('sid', id);
     final t = snapshot.subtitleTracks.where((t) => t.id == id).firstOrNull;
-    if (isNonLatinLanguage(t?.language)) await _useSystemFonts(true);
+    if (isNonLatinLanguage(t?.language)) await _noteOtherScript();
   }
 
   Future<void> subtitlesOff() => _set('sid', 'no');
@@ -444,10 +604,12 @@ class PlayerEngine {
       if (sid != null && sid != 'no') {
         _sid = sid;
         _external[path] = sid;
+        // Only now is it known to be a file of ours (see [subtitleDrawnByFlutter]).
+        await _syncSubtitleVisibility();
         _markDirty();
       }
     }
-    if (isNonLatinLanguage(language)) await _useSystemFonts(true);
+    if (isNonLatinLanguage(language)) await _noteOtherScript();
   }
 
   Future<void> setSubDelayMs(int ms) => _set('sub-delay', (ms / 1000).toStringAsFixed(2));
@@ -538,27 +700,253 @@ class PlayerEngine {
     await _placeSubtitles();
   }
 
-  /// Android: hand text subtitles to Flutter (system fonts). Bitmap subtitles stay with mpv.
-  Future<void> _useSystemFonts(bool on) async {
-    if (!Platform.isAndroid || _disposed || systemFontSubtitles.value == on) return;
-    systemFontSubtitles.value = on;
+  /// Android: this film's subtitle text needs the phone's own fonts.
+  Future<void> _noteOtherScript() async {
+    if (!Platform.isAndroid || _disposed || _otherScript) return;
+    _otherScript = true;
     await _syncSubtitleVisibility();
   }
 
   /// Android: a subtitle language the bundled font cannot draw switches before the first cue.
   Future<void> hintSubtitleLanguage(String? language) async {
-    if (isNonLatinLanguage(language)) await _useSystemFonts(true);
+    if (isNonLatinLanguage(language)) await _noteOtherScript();
   }
 
+  /// Android: decides who draws the selected subtitle (see [subtitleDrawnByFlutter]) and hides
+  /// mpv's own drawing when it is Flutter. Run again whenever the selection, the track list
+  /// or what is known about the text changes.
   Future<void> _syncSubtitleVisibility() async {
-    if (!Platform.isAndroid) return;
-    final bitmap = isBitmapSubtitle(snapshot.subtitle);
-    await _set('sub-visibility', systemFontSubtitles.value && !bitmap ? 'no' : 'yes');
+    if (!Platform.isAndroid || _disposed) return;
+    final sid = _sid;
+    _syncTracks(player.state.tracks);
+    final track = _subtitleTracks.where((t) => t.id == sid).firstOrNull;
+    final flutter = subtitleDrawnByFlutter(
+      selected: PlaybackState._isTrack(sid),
+      bitmap: isBitmapSubtitle(track),
+      codec: track?.codec,
+      attached: sid != null && isExternal(sid),
+      otherScript: _otherScript,
+    );
+    systemFontSubtitles.value = flutter;
+    _syncCue();
+    final visibility = flutter ? 'no' : 'yes';
+    if (visibility == _subVisibility) return;
+    _subVisibility = visibility;
+    await _set('sub-visibility', visibility);
   }
 
   /// True while Flutter must draw the current subtitle (see [systemFontSubtitles]).
-  bool get drawsSubtitlesInFlutter =>
-      Platform.isAndroid && systemFontSubtitles.value && !isBitmapSubtitle(snapshot.subtitle);
+  bool get drawsSubtitlesInFlutter => Platform.isAndroid && systemFontSubtitles.value;
+
+  /// What the Flutter-drawn subtitle shows right now: the primary subtitle's lines as styled
+  /// runs (italic, bold), each marked for the usual place or for the top of the picture
+  /// (`{\an8}`). Empty whenever mpv draws the subtitle itself ([drawsSubtitlesInFlutter] is
+  /// false), when subtitles are off, and between lines. The plain form the widget has always
+  /// read (`player.state.subtitle`) is still there; this is the same line with its styling.
+  SubtitleCue get subtitleCue => _cue;
+
+  /// [subtitleCue] every time it changes (never the same cue twice in a row).
+  Stream<SubtitleCue> get subtitleCues => _cues.stream;
+
+  void _syncCue() {
+    if (_disposed) return;
+    final lines = player.state.subtitle;
+    final next = drawsSubtitlesInFlutter && lines.isNotEmpty
+        ? subtitleCueFrom(plain: lines.first, ass: _assText)
+        : SubtitleCue.empty;
+    if (next == _cue) return;
+    _cue = next;
+    if (!_cues.isClosed) _cues.add(next);
+  }
+
+  // ───────────────────────────── picture quality ─────────────────────────────
+
+  /// Sets mpv's picture options for [quality] (the table is [pictureQualityOptions]). An
+  /// option this libmpv does not know is skipped and the rest still apply. Safe on a playing
+  /// film. From here on the film is watched for dropped frames (see [qualityLowered]).
+  Future<void> applyPictureQuality(PictureQuality quality) async {
+    if (_disposed) return;
+    _quality = quality;
+    _dropWatch.reset();
+    _watchDrops();
+    final platform = Platform.isAndroid ? PicturePlatform.android : PicturePlatform.windows;
+    for (final MapEntry(key: name, :value) in pictureQualityOptions(quality, platform).entries) {
+      await _set(name, value);
+    }
+  }
+
+  /// The quality this film plays at now: what was last applied, or one step lower each time
+  /// the device could not keep up.
+  PictureQuality? get pictureQuality => _quality;
+
+  /// The engine lowered the quality one step, for THIS film only, because it was dropping
+  /// frames (more than [kFrameDropLimit] in ten seconds of plain 1× playback). The new level
+  /// is already applied; the event is for telling the viewer. Settings are not touched.
+  Stream<PictureQuality> get qualityLowered => _lowered.stream;
+
+  PictureQuality? _quality;
+  final _dropWatch = FrameDropWatch();
+  final _lowered = StreamController<PictureQuality>.broadcast();
+  Timer? _dropTimer;
+
+  /// A seek since the last reading: frames skipped on the way to it say nothing about speed.
+  bool _jumped = false;
+
+  /// The dropped-frame count is only read while the film plays and there is a step left to
+  /// take: a paused film, or one already at Fast, has no timer.
+  void _watchDrops() {
+    final watch = !_disposed && player.state.playing && _quality?.lower != null;
+    if (!watch) {
+      _dropTimer?.cancel();
+      _dropTimer = null;
+      _dropWatch.reset();
+      return;
+    }
+    _dropTimer ??= Timer.periodic(kFrameDropEvery, (_) => unawaited(_readDrops()));
+  }
+
+  Future<void> _readDrops() async {
+    final st = player.state;
+    final steady = st.playing && !st.buffering && st.rate == 1.0 && !_jumped;
+    _jumped = false;
+    final quality = _quality;
+    final count = steady ? int.tryParse(await property('frame-drop-count') ?? '') : null;
+    if (_disposed || quality != _quality || !_dropWatch.add(count)) return;
+    final lower = quality?.lower;
+    if (lower == null) return;
+    await applyPictureQuality(lower);
+    if (!_lowered.isClosed) _lowered.add(lower);
+  }
+
+  /// Hardware decoding on or off for the film that is playing: mpv starts the other decoder
+  /// where the picture is and carries on. (The setting itself is the caller's to save.)
+  Future<void> setHwdec(bool on) async {
+    if (_disposed) return;
+    await _set('hwdec', on ? await _hwdecOn() : 'no');
+  }
+
+  /// `auto-safe`, as the film would have been opened with. On Android media_kit keeps
+  /// software decoding on an emulator whatever it is asked (its codecs are not real ones);
+  /// the same question is put to the same plugin here.
+  static Future<String> _hwdecOn() async {
+    if (!Platform.isAndroid) return 'auto-safe';
+    try {
+      const plugin = MethodChannel('com.alexmercerind/media_kit_video');
+      return await plugin.invokeMethod<bool>('Utils.IsEmulator') == true ? 'no' : 'auto-safe';
+    } on Object {
+      return 'auto-safe';
+    }
+  }
+
+  // ───────────────────────────── output size (Windows) ─────────────────────────────
+
+  /// Windows: makes mpv draw the picture [width] × [height] physical pixels (the size it has
+  /// on screen, from [outputSize]) instead of the film's own size, so mpv's scalers and
+  /// libass work at the screen's resolution. Zero or less puts the film's own size back.
+  /// A no-op on every other platform (on Android media_kit ties the surface to the film).
+  ///
+  /// The first size is applied at once; later ones [kOutputSizeDebounce] after the last call,
+  /// so a window being dragged does not make a new texture per frame. The size is kept
+  /// against media_kit, which sends the film's own size again whenever the film's picture
+  /// changes (see [_onOutputRect]).
+  Future<void> setOutputSize(int width, int height) async {
+    if (!Platform.isWindows || _disposed) return;
+    final want = width > 0 && height > 0 ? (width: width, height: height) : null;
+    if (_outputAsked && want == _outputWanted) return;
+    _outputWanted = want;
+    _outputRetries = 0;
+    _outputDebounce?.cancel();
+    _outputDebounce = null;
+    if (!_outputAsked) {
+      _outputAsked = true;
+      await _assertOutputSize();
+    } else {
+      _outputDebounce = Timer(kOutputSizeDebounce, () {
+        _outputDebounce = null;
+        unawaited(_assertOutputSize());
+      });
+    }
+  }
+
+  ({int width, int height})? _outputWanted;
+  ({int width, int height})? _outputSent;
+  bool _outputAsked = false;
+  bool _outputBusy = false;
+  bool _outputAgain = false;
+  int _outputRetries = 0;
+  Timer? _outputDebounce;
+  Timer? _outputCheck;
+
+  /// media_kit is drawing without the GPU (hardware decoding off, or no usable GPU): its
+  /// software renderer caps each side on its own, which would bend the picture, so sizes are
+  /// brought inside its limit whole.
+  bool _softwareOutput;
+
+  ({int width, int height})? get _outputTarget {
+    final want = _outputWanted;
+    return want == null || !_softwareOutput ? want : softwareOutputSize(want);
+  }
+
+  Future<void> _assertOutputSize() async {
+    if (_disposed) return;
+    if (_outputBusy) {
+      _outputAgain = true;
+      return;
+    }
+    _outputBusy = true;
+    try {
+      do {
+        _outputAgain = false;
+        final to = _outputTarget;
+        // media_kit's setSize returns early when asked for the size it remembers, although
+        // it has since sent the film's own size to the native side itself. The no-argument
+        // form makes it forget, and is the only way to say the same size a second time.
+        if (to == null || to == _outputSent) await controller.setSize();
+        if (to != null) await controller.setSize(width: to.width, height: to.height);
+        _outputSent = to;
+      } while (_outputAgain && !_disposed);
+    } on Object {
+      // No video output was made (media_kit said why): there is nothing to size.
+    } finally {
+      _outputBusy = false;
+    }
+    _checkOutputSoon();
+  }
+
+  /// media_kit reported the size of its texture. When that is not the size asked for,
+  /// media_kit has put the film's own size back (it does on every new `video-params`: a new
+  /// film, a rotation), and the size is asked for again.
+  void _onOutputRect() {
+    if (_disposed || _outputBusy || _outputDebounce != null) return;
+    final rect = controller.rect.value;
+    final to = _outputTarget;
+    if (rect == null || to == null || rect.width <= 1 || rect.height <= 1) return;
+    final state = outputSizeState(
+      width: rect.width.round(),
+      height: rect.height.round(),
+      wanted: to,
+    );
+    switch (state) {
+      case OutputSizeState.settled:
+        _outputRetries = 0;
+      case OutputSizeState.capped:
+        _softwareOutput = true;
+        unawaited(_assertOutputSize());
+      case OutputSizeState.lost:
+        // Bounded: a size media_kit will not keep must not be asked for for ever.
+        if (_outputRetries++ < kOutputSizeRetries) unawaited(_assertOutputSize());
+    }
+  }
+
+  /// The texture only changes size when mpv draws a frame, so there is nothing to check on
+  /// a paused film; on a playing one, a quarter of a second is a few frames.
+  void _checkOutputSoon() {
+    if (!Platform.isWindows || _disposed || _outputWanted == null) return;
+    _outputCheck?.cancel();
+    _outputCheck = Timer(const Duration(milliseconds: 250), () {
+      if (player.state.playing) _onOutputRect();
+    });
+  }
 
   // ───────────────────────────── properties ─────────────────────────────
 
@@ -661,11 +1049,19 @@ class PlayerEngine {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
-    _throttle?.cancel();
+    _emit.close();
+    _seek.close();
+    _volumeHold?.cancel();
+    _dropTimer?.cancel();
+    _outputDebounce?.cancel();
+    _outputCheck?.cancel();
+    if (Platform.isWindows) controller.rect.removeListener(_onOutputRect);
     for (final s in _subs) {
       await s.cancel();
     }
     await _state.close();
+    unawaited(_cues.close());
+    unawaited(_lowered.close());
     systemFontSubtitles.dispose();
     await player.dispose();
   }

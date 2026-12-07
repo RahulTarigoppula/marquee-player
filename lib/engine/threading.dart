@@ -3,6 +3,10 @@
 //
 //   idle ─open─► hashing ─► searching ─► downloading ─► flash ─► done
 //                   │ FileTooSmall is silent      │ stall ⇒ fallback rows, never a reset
+//
+// `hashing` is everything LOCAL (the fingerprint, the file beside the film, the cache, the
+// film's own tracks): the film waits for that and for nothing else. From `searching` on the
+// network is involved and the film is already playing ([leaderCue] is that rule).
 import 'dart:async';
 
 import 'package:clock/clock.dart';
@@ -33,6 +37,30 @@ class SearchRequest {
   final String? query; // raw filename (low confidence) or the manual search text
   final List<String> languages;
   const SearchRequest({this.hash, this.parsed, this.query, required this.languages});
+}
+
+/// The search by the file's fingerprint. One place builds it, so a search made ahead of time
+/// (the next episode's, while "Up next" counts) is the same request, and so the same cache
+/// row, as the one the film makes when it opens.
+SearchRequest hashSearchRequest(
+  MovieHash hash, {
+  ParsedName? parsed,
+  required List<String> languages,
+}) => SearchRequest(hash: hash, parsed: parsed, languages: languages);
+
+/// The search by name: the parsed title when the name was read with confidence, the raw file
+/// name otherwise (OpenSubtitles then reads it itself).
+SearchRequest nameSearchRequest({
+  ParsedName? parsed,
+  required String displayName,
+  required List<String> languages,
+}) {
+  final low = parsed == null || parsed.confidence == NameConfidence.low;
+  return SearchRequest(
+    parsed: low ? null : parsed,
+    query: low ? (parsed?.raw ?? displayName) : null,
+    languages: languages,
+  );
 }
 
 class DownloadOutcome {
@@ -194,11 +222,16 @@ class ThreadingMachine {
   }
 
   /// idle ─open(file)─► hashing. Libmpv opens the file concurrently with these phases.
+  ///
+  /// [searchOnline] false: the viewer has already chosen this film's subtitles (a track of
+  /// the file, or none). What is on disk is still attached, but nobody is asked online, so no
+  /// download can land later and replace that choice.
   Future<void> open({
     required String displayName,
     required int sizeBytes,
     ParsedName? parsed,
     double? containerFps,
+    bool searchOnline = true,
   }) async {
     final gen = ++_generation;
     _filenameSearchDone = false;
@@ -229,7 +262,9 @@ class ThreadingMachine {
       final existing = await ports.findExisting(hash);
       if (gen != _generation) return;
       if (existing != null) {
-        await _finish(gen, existing);
+        // Found on this device: nothing was waited for, so there is nothing to flash about.
+        // The film starts now.
+        _enter(LeaderPhase.done, from: _state.copyWith(attached: existing));
         return;
       }
     } on Object {
@@ -237,31 +272,41 @@ class ThreadingMachine {
       if (gen != _generation) return;
     }
 
+    if (!searchOnline) {
+      _enter(LeaderPhase.done, from: _state.copyWith(attached: const NoSubtitle()));
+      return;
+    }
     await _searchAndPick(gen, hash == null ? _nameRequest() : _hashRequest(hash));
   }
 
   SearchRequest _hashRequest(MovieHash hash) =>
-      SearchRequest(hash: hash, parsed: _state.parsed, languages: config.languages);
+      hashSearchRequest(hash, parsed: _state.parsed, languages: config.languages);
 
-  SearchRequest _nameRequest() {
-    final p = _state.parsed;
-    final low = p == null || p.confidence == NameConfidence.low;
-    return SearchRequest(
-      parsed: low ? null : p,
-      query: low ? (p?.raw ?? _displayName) : null,
-      languages: config.languages,
-    );
-  }
+  SearchRequest _nameRequest() => nameSearchRequest(
+    parsed: _state.parsed,
+    displayName: _displayName,
+    languages: config.languages,
+  );
 
   Future<void> _searchAndPick(int gen, SearchRequest req, {bool subdl = false}) async {
     final byName = req.hash == null;
     if (byName && !subdl) _filenameSearchDone = true;
     _enter(LeaderPhase.searching);
+    final port = subdl ? ports.subdl : ports.search;
+    // By fingerprint and by name AT THE SAME TIME (searching is free and unlimited): when the
+    // fingerprint finds nothing exact, the rows found by name are already there instead of
+    // one more round trip away. Its own failure only means "no rows by name".
+    final asked = port == null ? null : _guard(() => port(req), config.searchDeadline);
+    final named = byName || asked == null
+        ? null
+        : _guard(
+            () => ports.search(_nameRequest()),
+            config.searchDeadline,
+          ).then<List<SubtitleCandidate>?>((rows) => rows, onError: (Object _) => null);
     List<SubtitleCandidate> found;
     try {
-      final port = subdl ? ports.subdl : ports.search;
-      if (port == null) throw const ThreadingException(ThreadingFailure.noResults);
-      found = await _guard(() => port(req), config.searchDeadline);
+      if (asked == null) throw const ThreadingException(ThreadingFailure.noResults);
+      found = await asked;
     } on ThreadingException catch (e) {
       if (gen != _generation) return;
       _stall(e.failure, retryAfterSeconds: e.retryAfterSeconds);
@@ -286,17 +331,13 @@ class ThreadingMachine {
       _stall(ThreadingFailure.noResults);
       return;
     }
-    if (!byName) {
-      // No exact print. Search by name now (free, search is unlimited) so the rows are already
-      // there when the numeral stalls.
+    if (named != null) {
+      // No exact print: the rows found by name (asked for alongside) are listed with the
+      // stall.
       _filenameSearchDone = true;
-      try {
-        final named = await _guard(() => ports.search(_nameRequest()), config.searchDeadline);
-        if (gen != _generation) return;
-        _emit(_state.copyWith(candidates: _rank(_mergeUnique(merged, named))));
-      } on ThreadingException {
-        if (gen != _generation) return;
-      }
+      final rows = await named;
+      if (gen != _generation) return;
+      if (rows != null) _emit(_state.copyWith(candidates: _rank(_mergeUnique(merged, rows))));
     }
     // Rows found by name are guesses: they are listed for the viewer to choose from. A ticket
     // is never spent, and a `.1.srt` never written, without a tap.
@@ -406,4 +447,100 @@ class ThreadingMachine {
   }
 
   void dispose() => ++_generation;
+}
+
+// ───────────────────────────── the film and the leader ─────────────────────────────
+
+/// What the open film does about one change of the machine's state (see [leaderCue]).
+class LeaderCue {
+  /// Start the film now.
+  final bool begin;
+
+  /// Attach this (null: leave the film's subtitles as they are). [NoSubtitle] with
+  /// [explicit] false only settles the matter: a track mpv chose by itself stays on.
+  final SubtitleTrackRef? attach;
+
+  /// The leader ended in a decision: "no subtitles" then switches off what mpv selected.
+  final bool explicit;
+
+  /// The search stalled and the viewer has not been told: say its sentence (as the opening
+  /// notice when [begin], on its own when the film is already playing).
+  final Stalled? stall;
+
+  /// A subtitle found by the film's own search arrived after the film had started: say so.
+  final ExternalSubtitle? added;
+
+  /// The film's own search has had its say (it ended, or stalled): what the machine reports
+  /// from here on comes from the viewer's searches, which answer in the subtitle sheet, not
+  /// in a notice.
+  final bool heard;
+
+  const LeaderCue({
+    this.begin = false,
+    this.attach,
+    this.explicit = false,
+    this.stall,
+    this.added,
+    this.heard = false,
+  });
+
+  static const nothing = LeaderCue();
+}
+
+/// THE rule for starting a film: it waits only for what is on this device. The moment the
+/// machine turns to the network ([LeaderPhase.searching] and later) the film begins, with
+/// whatever subtitle mpv picked from the file itself; what the search finds joins the playing
+/// film when it arrives, and is announced once.
+///
+/// [started]: the film has been told to play. [attachedOnce]: a result of this search has
+/// already been attached (or the viewer chose something else meanwhile). [unheard]: the
+/// film's own, automatic search has not reported yet.
+LeaderCue leaderCue(
+  ThreadingState t, {
+  required bool started,
+  required bool attachedOnce,
+  required bool unheard,
+}) {
+  if (t.phase == LeaderPhase.done) {
+    final attach = attachedOnce ? null : t.attached;
+    return LeaderCue(
+      begin: !started,
+      attach: attach,
+      explicit: true,
+      added: started && unheard && attach is ExternalSubtitle ? attach : null,
+      heard: true,
+    );
+  }
+  final ev = t.event;
+  if (ev is Stalled) {
+    // Nothing was found, but nothing was refused either: an embedded track mpv picked by
+    // itself (a wanted language, or the file's own default) stays on.
+    if (!started) {
+      return LeaderCue(begin: true, attach: const NoSubtitle(), stall: ev, heard: true);
+    }
+    return unheard ? LeaderCue(stall: ev, heard: true) : LeaderCue.nothing;
+  }
+  final online =
+      t.phase == LeaderPhase.searching ||
+      t.phase == LeaderPhase.downloading ||
+      t.phase == LeaderPhase.flash;
+  if (!started && online) return const LeaderCue(begin: true, attach: NoSubtitle());
+  return LeaderCue.nothing;
+}
+
+/// Whether a film looks for subtitles online by itself when it opens. Not when the viewer
+/// already chose for this film ([filmChoice]: a track of the file, or off), and not when
+/// subtitles are off for its folder ([folderOff]) and the film has no choice of its own.
+bool searchesByItself({required String? filmChoice, required bool folderOff}) =>
+    filmChoice == null && !folderOff;
+
+/// Whether to ask ahead for the NEXT video's subtitles while "Up next" counts down. Only
+/// when this one got (or looked for) its own online: [searchedOnline] in this showing, or
+/// wearing a subtitle that was downloaded earlier. A folder whose videos carry their own
+/// subtitles, or have them in files beside them, never needed a request and must not start
+/// making them: nothing is sent that opening the next video would not have sent anyway.
+bool searchAheadWorthwhile(ThreadingState now, {required bool searchedOnline}) {
+  if (searchedOnline) return true;
+  final attached = now.attached;
+  return attached is ExternalSubtitle && attached.provider != SubtitleProvider.sidecar;
 }
