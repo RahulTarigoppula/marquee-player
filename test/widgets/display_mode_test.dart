@@ -51,16 +51,18 @@ Future<ProviderContainer> _start(
   addTearDown(c.dispose);
   c.listen(displayModeProvider, (_, _) {});
   // Settings load in a microtask or two; the provider then looks at what is open.
-  await t.pump();
-  await t.pump();
+  await t.pump(const Duration(milliseconds: 1));
+  await t.pump(const Duration(milliseconds: 1));
   return c;
 }
 
 StandInSession _session(ProviderContainer c) => c.read(sessionProvider.notifier) as StandInSession;
 
+/// Riverpod refreshes providers from a zero-length timer: a pump with no time in it leaves
+/// that timer pending, and what it would have recomputed undone.
 Future<void> _turn(WidgetTester t) async {
-  await t.pump();
-  await t.pump();
+  await t.pump(const Duration(milliseconds: 1));
+  await t.pump(const Duration(milliseconds: 1));
 }
 
 void main() {

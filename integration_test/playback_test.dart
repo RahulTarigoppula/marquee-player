@@ -721,8 +721,11 @@ void main() {
     }, timeout: _perTest);
 
     testWidgets('draws at the size asked for, and takes it back from media_kit', (tester) async {
-      if (!Platform.isWindows) {
-        markTestSkipped('The output size is only set on Windows.');
+      if (!Platform.isWindows || !PlayerEngine.screenSizeOutput) {
+        markTestSkipped(
+          'Drawing at screen size is off: re-creating the texture in quick succession crashed '
+          'media_kit on this runner (see PlayerEngine.setOutputSize).',
+        );
         return;
       }
       await _withEngine(tester, 'output-size', seekFilm, (e) async {

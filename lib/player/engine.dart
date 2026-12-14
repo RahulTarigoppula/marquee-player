@@ -849,7 +849,13 @@ class PlayerEngine {
   /// so a window being dragged does not make a new texture per frame. The size is kept
   /// against media_kit, which sends the film's own size again whenever the film's picture
   /// changes (see [_onOutputRect]).
+  ///
+  /// OFF unless [screenSizeOutput] is set. On the Windows CI runner (software rendering) the
+  /// tug-of-war with media_kit over the size re-created the texture six times in a second
+  /// and the process died inside media_kit's native resize. Until that can be reproduced on
+  /// a real GPU and tamed, the film is drawn at its own size, as in every release so far.
   Future<void> setOutputSize(int width, int height) async {
+    if (!screenSizeOutput) return;
     if (!Platform.isWindows || _disposed) return;
     final want = width > 0 && height > 0 ? (width: width, height: height) : null;
     if (_outputAsked && want == _outputWanted) return;
@@ -867,6 +873,9 @@ class PlayerEngine {
       });
     }
   }
+
+  /// Experimental (see [setOutputSize]): flip it in a debug session to try the sharper path.
+  static bool screenSizeOutput = false;
 
   ({int width, int height})? _outputWanted;
   ({int width, int height})? _outputSent;
