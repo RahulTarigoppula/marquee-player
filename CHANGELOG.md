@@ -3,7 +3,7 @@
 All notable changes to Marquee are recorded here. Versions follow [SemVer](https://semver.org);
 tags are `vX.Y.Z` and each one produces a GitHub Release (see `.github/workflows/release.yml`).
 
-## [2.3.0] - unreleased (branch `release/v2.3.0`)
+## [2.3.0] - 2026-12-14
 
 Three reviews of 2.2 (speed, visual experience, usability) became 37 issues (#22–#58). This
 release is the work on them. Not on `main` until the owner says so.
