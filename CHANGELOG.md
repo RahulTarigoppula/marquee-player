@@ -3,6 +3,65 @@
 All notable changes to Marquee are recorded here. Versions follow [SemVer](https://semver.org);
 tags are `vX.Y.Z` and each one produces a GitHub Release (see `.github/workflows/release.yml`).
 
+## [2.3.0] - unreleased (branch `release/v2.3.0`)
+
+Three reviews of 2.2 (speed, visual experience, usability) became 37 issues (#22–#58). This
+release is the work on them. Not on `main` until the owner says so.
+
+### Speed
+- **The film starts at once.** It no longer waits for the subtitle search: it plays as soon as
+  the local lookup has answered, and a subtitle found online joins with one notice. The
+  fingerprint and name searches go out together. (#22, #45)
+- **Controls answer in the same frame** (they used to trail by 100 ms, a tap by 400 ms), and the
+  playhead no longer snaps back after a seek. (#36, #29)
+- **Seeking shows a picture straight away**: jumps go to the nearest keyframe, then land exactly;
+  dragging the seek bar or swiping scrubs the picture live. (#37, #27)
+- **Thumbnails** come four at a time on Android and without fixed waits on Windows. (#39)
+- Rooms cut instead of cross-fading over the film's first frames; Home comes back with its
+  pictures still there; the old film's last frame is not written before the next starts.
+  (#42, #40, #41)
+- **Measured**, by timing marks the app logs locally and CI reads on an Android emulator: tap to
+  playing 48–55 ms on a warm open, first picture at about 85 ms, back to Home in 22 ms. CI fails
+  if a warm open passes 400 ms. (#38)
+
+### Visual experience
+- **Home leads with the film's own picture** at full strength, not a sign over a tint. (#47)
+- **The tapped card becomes the picture**: its frame flies to where the film will be and holds
+  until the first frame is drawn. (#48)
+- **A lit seek bar**: a thin amber line with a tungsten head that opens to the film strip under
+  the hand. Overlays have entrances and exits. (#52, #53)
+- **Picture quality** setting (Fast / Balanced / Best): dithering by default, so 10-bit films no
+  longer band; debanding above. Steps down by itself if frames drop. (#49)
+- **Android: subtitles drawn at screen resolution** by Flutter with a true outline and italics,
+  instead of being stretched with the film. (#50)
+- **Android: the screen's refresh rate follows the film** (24 fps on a 120 Hz mode), switchable.
+  (#55)
+- Sharper 640 px library frames that avoid black frames; folders as mosaics; one card size;
+  real Windows caption buttons; a settled day theme. (#51, #56, #58)
+
+### Usability
+- **How you watch carries on**: speed, fill, audio and subtitle language are remembered for the
+  folder. (#23)
+- **Next episode on Home** when the last one is finished; episode numbers everywhere. (#25, #24)
+- **Subtitles found online are one tap away** in the Subtitles menu, with a count on the button;
+  the subtitle panel opens beside the picture so what is being styled stays visible.
+  (#26, #54, #43)
+- **Library**: keeps its place after a film; "Not watched yet" / "Started" / "New"; mark as
+  watched; folder menu with hide. (#28, #32 in part)
+- **Windows keys**: `V` subtitles, `Backspace` normal speed, `PageUp` / `PageDown` chapters,
+  `Home` start, Enter on Home; several dropped files play as a queue. (#33)
+- Settings and a hardware-decoding switch from inside the player; the can't-play card can retry
+  without hardware decoding. (#34)
+- All 39 subtitle languages, the phone's own first; a phone's first run offers "Show my
+  videos". (#30, #31)
+- Controls never hide from a screen reader; text scales to 200 %. (#35)
+
+### Not in this release
+- Drawing the picture at screen resolution on Windows (#46): built, switched off. It crashed
+  media_kit on the CI runner.
+- Multi-select and delete in the Library (#32, the rest); the "waking the disk" screen (#44,
+  the rest).
+
 ## [2.2.0] - 2026-11-27
 
 Two reviews of 2.1 (looks and ease of use; stability and speed), and the fixes.
