@@ -17,12 +17,12 @@ dependencies:
   media_kit_libs_video: ^1.0.7 # pulls the LGPL `default` native builds — NEVER encoders-gpl
 
   # ── state ──
-  flutter_riverpod: ^3.0.0 # threadingProvider / houseProvider — the whole state layer
+  flutter_riverpod: ^3.5.0 # threadingProvider / houseProvider — the whole state layer
 
   # ── database ──
-  drift: ^2.28.0 # code-generated: `dart run build_runner build …`
-  drift_flutter: ^0.2.0
-  sqlite3_flutter_libs: ^0.5.0
+  drift: ^2.35.4 # code-generated: `dart run build_runner build …`
+  drift_flutter: ^0.3.1
+  sqlite3_flutter_libs: ^0.6.0+eol
 
   # ── platform ──
   path_provider: ^2.1.0 # %LOCALAPPDATA%\Marquee — drift DB, mpv.log, subtitle fallback
@@ -30,11 +30,11 @@ dependencies:
   file_picker: ^10.0.0 # SAF on Android, native dialog on Windows
   flutter_secure_storage: ^9.2.0 # the OpenSubtitles JWT only, never the password
   wakelock_plus: ^1.2.0
-  screen_brightness: ^2.0.0 # per-app override, restored on exit
-  window_manager: ^0.5.0 # frameless Windows window (MIT)
+  screen_brightness: ^2.1.12 # per-app override, restored on exit
+  window_manager: ^0.7.1 # frameless Windows window (MIT)
 
   # ── presentation ──
-  flutter_svg: ^2.0.0 # the Lucide SVG subset in assets/icons/
+  flutter_svg: ^2.5.1 # the Lucide SVG subset in assets/icons/
   material_color_utilities: ^0.13.0 # bias light — NOT palette_generator (discontinued)
 
   # ── plumbing ──
@@ -50,10 +50,10 @@ dev_dependencies:
     sdk: flutter
   integration_test:
     sdk: flutter
-  drift_dev: ^2.28.0
-  build_runner: ^2.4.0
+  drift_dev: ^2.35.3
+  build_runner: ^2.17.1
   flutter_lints: ^6.0.0
-  test: ^1.31.1
+  test: ^1.32.0
   fake_async: ^1.3.3
 
 flutter:
