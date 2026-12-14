@@ -23,6 +23,26 @@ enum SubtitleTint {
 }
 
 /// One-tap sound profiles (a 10-band equaliser underneath, see `lib/engine/audio_fx.dart`).
+/// How much work mpv puts into the picture. media_kit switches every quality option off for
+/// speed; these put them back in steps (the options behind each step are in
+/// lib/engine/picture_quality.dart).
+enum PictureQuality {
+  /// media_kit's own values: the least work, for a phone or PC that struggles.
+  fast('Fast'),
+
+  /// Dithering (no banding on 10-bit films) and, where mpv scales the picture, good scalers.
+  balanced('Balanced'),
+
+  /// Debanding and the best scalers: wants a recent GPU.
+  best('Best');
+
+  final String label;
+  const PictureQuality(this.label);
+
+  /// One step down, for a device that drops frames; null from the bottom.
+  PictureQuality? get lower => index == 0 ? null : values[index - 1];
+}
+
 enum EqPreset {
   flat('Off'),
   voiceBoost('Clear voices'),
@@ -130,6 +150,19 @@ class Settings {
   /// never shown unasked again (More › Touch gestures brings it back).
   final bool gestureHintSeen;
 
+  /// How the picture fills the screen (a `PictureFit` name: fit, fill, wide, classic,
+  /// stretch). It used to be forgotten at every film; someone who pinches to "Fill" on a tall
+  /// phone wants it at the next episode too. Kept as a name: playback.dart, where PictureFit
+  /// lives, already imports this file.
+  final String pictureFit;
+
+  /// How much work mpv puts into the picture (see [PictureQuality]).
+  final PictureQuality pictureQuality;
+
+  /// Android: ask the screen for a refresh rate that is a whole multiple of the film's frame
+  /// rate (24 fps on a 120 Hz mode instead of 60), so pans do not judder.
+  final bool matchRefreshRate;
+
   const Settings({
     this.languages = const ['en'],
     this.preferHearingImpaired = false,
@@ -163,6 +196,9 @@ class Settings {
     this.showRemaining = false,
     this.backgroundPlay = false,
     this.gestureHintSeen = false,
+    this.pictureFit = 'fit',
+    this.pictureQuality = PictureQuality.balanced,
+    this.matchRefreshRate = true,
   });
 
   Settings copyWith({
@@ -198,6 +234,9 @@ class Settings {
     bool? showRemaining,
     bool? backgroundPlay,
     bool? gestureHintSeen,
+    String? pictureFit,
+    PictureQuality? pictureQuality,
+    bool? matchRefreshRate,
   }) => Settings(
     languages: languages ?? this.languages,
     preferHearingImpaired: preferHearingImpaired ?? this.preferHearingImpaired,
@@ -231,6 +270,9 @@ class Settings {
     showRemaining: showRemaining ?? this.showRemaining,
     backgroundPlay: backgroundPlay ?? this.backgroundPlay,
     gestureHintSeen: gestureHintSeen ?? this.gestureHintSeen,
+    pictureFit: pictureFit ?? this.pictureFit,
+    pictureQuality: pictureQuality ?? this.pictureQuality,
+    matchRefreshRate: matchRefreshRate ?? this.matchRefreshRate,
   );
 
   static int _seekStep(int v) => seekSteps.contains(v) ? v : 10;
@@ -271,7 +313,10 @@ class Settings {
       other.librarySort == librarySort &&
       other.showRemaining == showRemaining &&
       other.backgroundPlay == backgroundPlay &&
-      other.gestureHintSeen == gestureHintSeen;
+      other.gestureHintSeen == gestureHintSeen &&
+      other.pictureFit == pictureFit &&
+      other.pictureQuality == pictureQuality &&
+      other.matchRefreshRate == matchRefreshRate;
 
   @override
   int get hashCode => Object.hashAll([
@@ -307,6 +352,9 @@ class Settings {
     showRemaining,
     backgroundPlay,
     gestureHintSeen,
+    pictureFit,
+    pictureQuality,
+    matchRefreshRate,
   ]);
 
   /// The fields that change how mpv draws text subtitles (size, look, placement, colour).
@@ -359,6 +407,9 @@ class Settings {
     'showRemaining': showRemaining,
     'backgroundPlay': backgroundPlay,
     'gestureHintSeen': gestureHintSeen,
+    'pictureFit': pictureFit,
+    'pictureQuality': pictureQuality.name,
+    'matchRefreshRate': matchRefreshRate,
   };
 
   /// Unknown fields are ignored and missing ones keep their defaults (the import rule, §5.5).
@@ -408,6 +459,9 @@ class Settings {
       showRemaining: pick('showRemaining', d.showRemaining),
       backgroundPlay: pick('backgroundPlay', d.backgroundPlay),
       gestureHintSeen: pick('gestureHintSeen', d.gestureHintSeen),
+      pictureFit: pick('pictureFit', d.pictureFit),
+      pictureQuality: PictureQuality.values.asNameMap()[j['pictureQuality']] ?? d.pictureQuality,
+      matchRefreshRate: pick('matchRefreshRate', d.matchRefreshRate),
     );
   }
 }

@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../engine/first_run.dart';
 import '../../engine/models/models.dart';
 import '../../engine/sentences.dart';
 import '../../state/notice.dart';
@@ -16,7 +17,8 @@ import '../../theme/house.dart';
 import '../../theme/tokens.dart';
 import '../components/primitives.dart';
 
-/// Languages offered for subtitles and audio, most requested first.
+/// The languages asked for most, most requested first. The pickers offer every language the
+/// app can name ([languageChoices]); this is the short list for a place with room for few.
 const kOfferedLanguages = [
   'en', 'hi', 'ta', 'te', 'ml', 'bn', 'mr', 'es', 'fr', 'de', 'it', 'pt', 'ru', 'ja', 'ko', //
   'zh', 'ar', 'nl', 'sv', 'pl', 'tr',
@@ -41,11 +43,7 @@ class SettingsGroup extends StatelessWidget {
         Tokens.space5,
         Tokens.space4,
       ),
-      decoration: BoxDecoration(
-        color: p.surface.withValues(alpha: h.matinee ? 0.75 : 0.6),
-        borderRadius: BorderRadius.circular(Tokens.radiusLg),
-        border: Border.all(color: p.border),
-      ),
+      decoration: h.cardDecoration(),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -121,8 +119,10 @@ class StatusLine extends StatelessWidget {
 void editSettings(WidgetRef ref, Settings Function(Settings) f) =>
     unawaited(ref.read(settingsProvider.notifier).edit(f));
 
-/// Language chips with names and a preference number; up to [Settings.maxLanguages].
-class LanguagePicker extends StatelessWidget {
+/// Language chips with names and a preference number; up to [Settings.maxLanguages]. Every
+/// language the app can name is here: the chosen ones first, then the device's own, then the
+/// rest by name.
+class LanguagePicker extends ConsumerStatefulWidget {
   final List<String> selected;
   final bool allowEmpty;
   final String semanticPrefix;
@@ -136,29 +136,57 @@ class LanguagePicker extends StatelessWidget {
   });
 
   @override
+  ConsumerState<LanguagePicker> createState() => _LanguagePickerState();
+}
+
+class _LanguagePickerState extends ConsumerState<LanguagePicker> {
+  late List<String> _order = _sorted();
+
+  /// What this picker last asked for, to tell its own change from one made elsewhere.
+  List<String>? _asked;
+
+  List<String> _sorted() =>
+      languageChoices(chosen: widget.selected, deviceCodes: ref.read(deviceLanguagesProvider));
+
+  @override
+  void didUpdateWidget(LanguagePicker old) {
+    super.didUpdateWidget(old);
+    // The order is set when the list arrives (the saved settings, an imported library) and
+    // then left alone: a chip that jumped to the front when tapped would leave the finger
+    // over a different language.
+    if (!listEquals(widget.selected, old.selected) && !listEquals(widget.selected, _asked)) {
+      _order = _sorted();
+    }
+  }
+
+  void _tap(String code) {
+    final l = [...widget.selected];
+    if (l.contains(code)) {
+      if (widget.allowEmpty || l.length > 1) l.remove(code);
+    } else if (l.length < Settings.maxLanguages) {
+      l.add(code);
+    } else {
+      return;
+    }
+    _asked = l;
+    widget.onChanged(l);
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final selected = widget.selected;
     final full = selected.length >= Settings.maxLanguages;
     return Wrap(
       spacing: Tokens.space2,
       runSpacing: Tokens.space2,
       children: [
-        for (final code in kOfferedLanguages)
+        for (final code in _order)
           _LangChip(
             code: code,
             order: selected.indexOf(code),
             dim: full && !selected.contains(code),
-            semanticPrefix: semanticPrefix,
-            onTap: () {
-              final l = [...selected];
-              if (l.contains(code)) {
-                if (allowEmpty || l.length > 1) l.remove(code);
-              } else if (l.length < Settings.maxLanguages) {
-                l.add(code);
-              } else {
-                return;
-              }
-              onChanged(l);
-            },
+            semanticPrefix: widget.semanticPrefix,
+            onTap: () => _tap(code),
           ),
       ],
     );

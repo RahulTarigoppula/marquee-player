@@ -15,16 +15,90 @@ import '../../engine/models/models.dart';
 import '../../engine/playback.dart';
 import '../../platform/window.dart';
 import '../../player/engine.dart';
+import '../../player/output_size.dart';
 import '../../player/preview.dart';
 import '../../state/providers.dart';
 import '../../state/session.dart';
 import '../../theme/house.dart';
 import '../../theme/tokens.dart';
+import '../components/appear.dart';
 import '../components/kit.dart';
 import '../components/primitives.dart';
 import '../components/sync_rule.dart';
 import 'controls/controls_bar.dart';
+import 'controls/system_subtitles.dart';
 import 'controls/widgets.dart';
+
+/// Draws the film: [fit] and [aspectRatio] as media_kit's `Video` takes them, [fill] behind
+/// the picture where it does not reach.
+typedef FilmPictureBuilder =
+    Widget Function(
+      PlayerEngine engine, {
+      required BoxFit fit,
+      required double? aspectRatio,
+      required Color fill,
+    });
+
+/// What draws the film in [PictureLayer]: media_kit's `Video` on the player's own texture. A
+/// widget test has no libmpv to make that texture with, so it overrides this with a still and
+/// can then run the whole room.
+final filmPictureProvider = Provider<FilmPictureBuilder>((ref) => _videoPicture);
+
+Widget _videoPicture(
+  PlayerEngine engine, {
+  required BoxFit fit,
+  required double? aspectRatio,
+  required Color fill,
+}) => Video(
+  controller: engine.controller,
+  controls: NoVideoControls,
+  fill: fill,
+  fit: fit,
+  aspectRatio: aspectRatio,
+  // Keep-awake only while the film actually plays (released on pause).
+  wakelock: true,
+  // media_kit would pause the film itself every time the app leaves the front,
+  // which silently undid "Keep playing in the background". Whether leaving pauses
+  // is the app shell's decision alone (lib/app.dart).
+  pauseUponEnteringBackgroundMode: false,
+);
+
+/// The film in Android's picture-in-picture window: the picture and none of the room, except
+/// the subtitles Flutter draws ([drawSubtitles]: on Android, always). mpv's own drawing is
+/// switched off for every plain text subtitle there (see system_subtitles.dart), so a window
+/// with the picture alone would be a film without its subtitles. They are sized for a room
+/// this small, and nothing lifts them: the window has no controls of ours.
+class PipPicture extends StatelessWidget {
+  final PlayerEngine engine;
+  final PictureFit fit;
+  final Settings settings;
+  final bool drawSubtitles;
+  const PipPicture({
+    super.key,
+    required this.engine,
+    required this.fit,
+    required this.settings,
+    required this.drawSubtitles,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final picture = PictureLayer(engine: engine, fit: fit, transparent: false);
+    if (!drawSubtitles) return picture;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        picture,
+        SystemFontSubtitles(
+          engine: engine,
+          settings: settings,
+          minSize: kSubtitleSmallRoomMinSize,
+          sideMargin: kSubtitleSmallRoomSideMargin,
+        ),
+      ],
+    );
+  }
+}
 
 /// The picture alone. Rebuilt when the fit, the room's size or the film's own size changes,
 /// never by a clock tick. Rotation, zoom and the levels are mpv's work (see
@@ -33,6 +107,10 @@ import 'controls/widgets.dart';
 /// libass draws the subtitle line INTO that texture, so "Fill (crop)" would cut it off with
 /// the bottom of the picture: this layer knows how much is cropped and tells the engine to
 /// move the line in by as much.
+///
+/// It also knows how large the picture is on the screen, in the screen's own pixels, and
+/// tells the engine (Windows: mpv then draws at that size instead of the film's own and
+/// leaving the stretch to Flutter; see lib/player/output_size.dart).
 class PictureLayer extends ConsumerStatefulWidget {
   final PlayerEngine engine;
   final PictureFit fit;
@@ -65,9 +143,17 @@ class _PictureLayerState extends ConsumerState<PictureLayer> {
     scheduleMicrotask(() => unawaited(engine.setSubtitleCrop(crop)));
   }
 
+  /// Told every time the layer is laid out: the engine itself drops a size it already has
+  /// and waits out a window that is still being dragged.
+  void _syncOutput(({int width, int height}) size) {
+    final engine = widget.engine;
+    scheduleMicrotask(() => unawaited(engine.setOutputSize(size.width, size.height)));
+  }
+
   @override
   Widget build(BuildContext context) {
     final fit = widget.fit;
+    final picture = ref.watch(filmPictureProvider);
     final film = ref.watch(
       playbackProvider.select((v) => (w: v.value?.width ?? 0, h: v.value?.height ?? 0)),
     );
@@ -82,10 +168,18 @@ class _PictureLayerState extends ConsumerState<PictureLayer> {
                 )
               : 0,
         );
+        final shown = outputSize(
+          roomWidth: box.maxWidth,
+          roomHeight: box.maxHeight,
+          devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+          filmWidth: film.w,
+          filmHeight: film.h,
+          fit: fit,
+        );
+        if (shown != null) _syncOutput(shown);
         return RepaintBoundary(
-          child: Video(
-            controller: widget.engine.controller,
-            controls: NoVideoControls,
+          child: picture(
+            widget.engine,
             fill: widget.transparent ? const Color(0x00000000) : Tokens.pictureBg,
             fit: switch (fit) {
               PictureFit.fill => BoxFit.cover,
@@ -93,12 +187,6 @@ class _PictureLayerState extends ConsumerState<PictureLayer> {
               _ => BoxFit.contain,
             },
             aspectRatio: fit.forcedAspect,
-            // Keep-awake only while the film actually plays (released on pause).
-            wakelock: true,
-            // media_kit would pause the film itself every time the app leaves the front,
-            // which silently undid "Keep playing in the background". Whether leaving pauses
-            // is the app shell's decision alone (lib/app.dart).
-            pauseUponEnteringBackgroundMode: false,
           ),
         );
       },
@@ -116,6 +204,11 @@ class ControlsLayer extends ConsumerStatefulWidget {
   final AuditoriumMenu? menu;
   final FilmOrientation orientation;
   final ControlsActions actions;
+
+  /// What the film was doing before a scrub paused it (see `SessionNotifier.scrubStart`). The
+  /// play button keeps to that while it is set, so it does not flip to "play" under a finger
+  /// that is only looking for a scene. Null: the film's own word.
+  final bool? heldPlaying;
   const ControlsLayer({
     super.key,
     required this.session,
@@ -126,14 +219,27 @@ class ControlsLayer extends ConsumerStatefulWidget {
     required this.actions,
     this.visible = true,
     this.orientation = FilmOrientation.auto,
+    this.heldPlaying,
   });
 
   @override
   ConsumerState<ControlsLayer> createState() => _ControlsLayerState();
 }
 
+/// After the seek bar is let go the playhead stays where it was put until the film reports a
+/// position this close to it...
+const double kScrubLandedWithin = 1.5;
+
+/// ...or until this long has passed (a seek the player refused: the playhead goes back).
+const Duration kScrubHeldFor = Duration(seconds: 2);
+
 class _ControlsLayerState extends ConsumerState<ControlsLayer> {
+  /// Where the hand has the playhead (seconds): while it drags, and after it lets go until
+  /// the film has caught up ([_released]). Cleared on release, the playhead showed the OLD
+  /// position for a moment, then the new one: it snapped back under the finger.
   double? _scrub;
+  bool _released = false;
+  Timer? _scrubHeld;
 
   // The seek bar's preview frames (see lib/player/preview.dart): asked of the session on the
   // first hover, and only ever rebuilt here when a frame becomes (or stops being) available.
@@ -143,13 +249,45 @@ class _ControlsLayerState extends ConsumerState<ControlsLayer> {
   @override
   void didUpdateWidget(ControlsLayer old) {
     super.didUpdateWidget(old);
-    if (old.session.engine != widget.session.engine) _dropPreview(); // it went with its film
+    if (old.session.engine != widget.session.engine) {
+      _dropPreview(); // it went with its film
+      _dropScrub(); // and so did the place the hand had chosen in it
+    }
   }
 
   @override
   void dispose() {
+    _scrubHeld?.cancel();
     _dropPreview();
     super.dispose();
+  }
+
+  void _dropScrub() {
+    _scrubHeld?.cancel();
+    _scrubHeld = null;
+    _scrub = null;
+    _released = false;
+  }
+
+  /// The hand is on the bar at [seconds].
+  void _dragTo(double seconds) {
+    _scrubHeld?.cancel();
+    setState(() {
+      _scrub = seconds;
+      _released = false;
+    });
+  }
+
+  /// The hand let go (or tapped the bar) at [seconds]: the playhead waits there for the film.
+  void _releaseAt(double seconds) {
+    _scrubHeld?.cancel();
+    _scrubHeld = Timer(kScrubHeldFor, () {
+      if (mounted) setState(_dropScrub);
+    });
+    setState(() {
+      _scrub = seconds;
+      _released = true;
+    });
   }
 
   void _dropPreview() {
@@ -188,6 +326,10 @@ class _ControlsLayerState extends ConsumerState<ControlsLayer> {
       settingsValueProvider.select((x) => (step: x.seekStepSeconds, remaining: x.showRemaining)),
     );
     final dur = pb.duration.inMilliseconds / 1000;
+    final at = pb.position.inMilliseconds / 1000;
+    // The film has arrived where the hand left the playhead: from here on it is the film's
+    // own position again. (A plain field, read in this same build: nothing to rebuild for.)
+    if (_released && _scrub != null && (at - _scrub!).abs() <= kScrubLandedWithin) _dropScrub();
     final a = widget.actions;
     final attached = s.threading.attached;
     final preview = _preview;
@@ -198,17 +340,20 @@ class _ControlsLayerState extends ConsumerState<ControlsLayer> {
       seekPreview: frames == null ? null : PreviewPicture(controller: frames),
       data: ControlsData(
         title: s.displayTitle,
-        position: _scrub ?? pb.position.inMilliseconds / 1000,
+        position: _scrub ?? at,
         duration: dur,
         buffered: pb.buffer.inMilliseconds / 1000,
         buffering: pb.buffering,
-        playing: pb.playing,
+        playing: widget.heldPlaying ?? pb.playing,
         volume: pb.volume,
         muted: pb.muted,
         rate: pb.rate,
         delayMs: s.delayMs,
         hasSubtitle: pb.hasSubtitle,
         matched: attached is ExternalSubtitle && attached.syncedByHash,
+        // Only once the film is up: before that the opening screen is the one that says so.
+        subtitlesBusy: s.started && s.subtitlesBusy,
+        subtitleOffers: s.threading.candidates.length,
         detents: detentsFor(s.chapters, dur),
         chapterTitles: {
           for (final c in s.chapters)
@@ -239,17 +384,15 @@ class _ControlsLayerState extends ConsumerState<ControlsLayer> {
         onToggleSync: a.onToggleSync,
         onSeekBy: a.onSeekBy,
         onSeek: (v) {
-          setState(() => _scrub = null);
+          _releaseAt(v);
           a.onSeek(v);
         },
         onScrub: (v) {
-          setState(() => _scrub = v);
+          _dragTo(v);
           a.onScrub(v);
         },
-        onScrubEnd: () {
-          setState(() => _scrub = null);
-          a.onScrubEnd();
-        },
+        // The drag's own end is `onSeek`, just before this: the playhead is already waiting.
+        onScrubEnd: a.onScrubEnd,
         onVolume: a.onVolume,
         onMenu: a.onMenu,
         onPrevious: a.onPrevious,
@@ -302,7 +445,10 @@ class SkipChapterButton extends ConsumerWidget {
 
   /// Told what was skipped (for the screen's readout).
   final ValueChanged<String>? onSkipped;
-  const SkipChapterButton({super.key, required this.desktop, this.onSkipped});
+
+  /// False while something else has its corner (a menu, the "Up next" card): it steps out.
+  final bool show;
+  const SkipChapterButton({super.key, required this.desktop, this.onSkipped, this.show = true});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -313,24 +459,31 @@ class SkipChapterButton extends ConsumerWidget {
             : (chapters: s.chapters, hasNext: s.nextPath != null),
       ),
     );
-    if (film == null || film.chapters.isEmpty) return const SizedBox.shrink();
-    final skip = ref.watch(
-      playbackProvider.select((v) {
-        final pb = v.value;
-        if (pb == null || pb.completed) return null;
-        return skippableChapter(
-          film.chapters,
-          pb.position.inMilliseconds / 1000,
-          pb.duration.inMilliseconds / 1000,
-          hasNext: film.hasNext,
-        );
-      }),
-    );
-    if (skip == null) return const SizedBox.shrink();
-    return SkipPill(
-      label: skip.label,
-      keyHint: desktop ? 'Enter' : null,
-      onTap: () => unawaited(_skip(ref)),
+    final skip = film == null || film.chapters.isEmpty
+        ? null
+        : ref.watch(
+            playbackProvider.select((v) {
+              final pb = v.value;
+              if (pb == null || pb.completed) return null;
+              return skippableChapter(
+                film.chapters,
+                pb.position.inMilliseconds / 1000,
+                pb.duration.inMilliseconds / 1000,
+                hasNext: film.hasNext,
+              );
+            }),
+          );
+    final shown = show && skip != null;
+    return Appear(
+      show: shown,
+      style: AppearStyle.pill,
+      child: skip == null
+          ? null
+          : SkipPill(
+              label: skip.label,
+              keyHint: desktop ? 'Enter' : null,
+              onTap: () => unawaited(_skip(ref)),
+            ),
     );
   }
 
@@ -403,18 +556,22 @@ class _LiveVideoDetailsState extends State<LiveVideoDetails> {
 
 /// A file libmpv could not open. The card covers the whole room, controls included (there
 /// is nothing to control): the one [sentence] it is handed, whatever it says, the file's own
-/// name so a person with ten downloads knows which one it was, and the two things there are
-/// to do about it.
+/// name so a person with ten downloads knows which one it was, and the things there are to do
+/// about it: the same again, the same again decoded in software ([onWithoutHardware], offered
+/// only while hardware decoding is on: it is the usual cure for a file the graphics chip
+/// chokes on), or Home.
 class Undecodable extends StatelessWidget {
   final String sentence;
   final String fileName;
   final VoidCallback onRetry, onBack;
+  final VoidCallback? onWithoutHardware;
   const Undecodable({
     super.key,
     required this.sentence,
     required this.fileName,
     required this.onRetry,
     required this.onBack,
+    this.onWithoutHardware,
   });
 
   @override
@@ -464,6 +621,11 @@ class Undecodable extends StatelessWidget {
                         kind: ButtonKind.primary,
                         onPressed: onRetry,
                       ),
+                      if (onWithoutHardware != null)
+                        HouseButton(
+                          label: 'Try without hardware decoding',
+                          onPressed: onWithoutHardware,
+                        ),
                       HouseButton(label: 'Back to Home', onPressed: onBack),
                     ],
                   ),

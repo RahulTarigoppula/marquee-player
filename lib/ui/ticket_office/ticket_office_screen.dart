@@ -313,7 +313,8 @@ class _SectionTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final p = House.paletteOf(context);
+    final h = House.of(context);
+    final p = h.palette;
     return Pressable(
       key: ValueKey('tile-${section.name}'),
       label: section.title,
@@ -323,11 +324,7 @@ class _SectionTile extends StatelessWidget {
       builder: (context, s) => AnimatedContainer(
         duration: Tokens.durFast,
         padding: const EdgeInsets.symmetric(horizontal: Tokens.space4, vertical: Tokens.space4),
-        decoration: BoxDecoration(
-          color: s.lit ? p.surface2 : p.surface.withValues(alpha: 0.7),
-          borderRadius: BorderRadius.circular(Tokens.radiusLg),
-          border: Border.all(color: p.border),
-        ),
+        decoration: h.cardDecoration(lit: s.lit),
         child: ExcludeSemantics(
           child: Row(
             children: [

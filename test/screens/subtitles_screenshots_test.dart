@@ -1,5 +1,7 @@
 // Screenshots of everything that finds, picks and styles subtitles: the opening screen, the
-// subtitle options sheet over a playing video, and Settings › Subtitles in its reading order.
+// subtitle options panel beside a playing video (a column on desktop and on a phone held
+// sideways, a sheet under the picture on an upright phone; the subtitle on the picture is
+// never covered), and Settings › Subtitles in its reading order.
 // Tagged `screenshot` (see screenshots_test.dart).
 //
 // The open video is a fixed value: no Player (libmpv is not loaded in a test), no network. The
@@ -22,12 +24,13 @@ import 'package:marquee/platform/files.dart' show OpenedFile;
 import 'package:marquee/player/engine.dart';
 import 'package:marquee/state/providers.dart';
 import 'package:marquee/state/session.dart';
-import 'package:marquee/ui/booth/booth_sheet.dart';
+import 'package:marquee/ui/booth/booth_sheet.dart' show BoothSection, boothStartProvider;
 import 'package:marquee/ui/threading/threading_overlay.dart';
 import 'package:marquee/ui/ticket_office/ticket_office_screen.dart';
 import 'package:media_kit/media_kit.dart' show SubtitleTrack;
 
 import 'harness.dart';
+import 'player_fakes.dart';
 
 // ───────────────────────────── stand-ins ─────────────────────────────
 
@@ -215,9 +218,11 @@ List<Override> _open(
   FilmSession film, {
   Quota quota = Quota.anonymous,
   Settings settings = const Settings(languages: ['en', 'hi']),
+  bool panel = false,
 }) => screenOverrides(
   settings: settings,
   extra: [
+    if (panel) boothOpenProvider.overrideWith(() => FixedToggle(true)),
     sessionProvider.overrideWith(() => _FakeSession(film)),
     playbackProvider.overrideWith((ref) => Stream.value(film.engine.snapshot)),
     quotaProvider.overrideWith(() => _FakeQuota(quota)),
@@ -277,13 +282,15 @@ void main() {
     // ── Subtitle options, over the playing video ──
 
     testWidgets('subtitle options, a subtitle attached, $device', (t) async {
+      final picture = await fakeFilmPicture(t, scene: FilmScene.lamplit);
       await shoot(
         t,
         'booth_attached_$device',
-        _over(const BoothSheet()),
+        FakePlayer(film: picture),
         size: size,
         platform: platform,
         overrides: _open(
+          panel: true,
           _film(
             threading: const ThreadingState(phase: LeaderPhase.done, attached: _attached),
             started: true,
@@ -297,13 +304,40 @@ void main() {
     });
 
     testWidgets('subtitle options, results to pick from, $device', (t) async {
+      final picture = await fakeFilmPicture(t, scene: FilmScene.nightStreet);
       await shoot(
         t,
         'booth_results_$device',
-        _over(const BoothSheet()),
+        FakePlayer(film: picture),
         size: size,
         platform: platform,
-        overrides: _open(_film(threading: _pickOne, started: true)),
+        overrides: _open(_film(threading: _pickOne, started: true), panel: true),
+      );
+    });
+
+    // The reason the panel stands beside the picture: the line it restyles stays in sight.
+    testWidgets('subtitle options, timing and look, $device', (t) async {
+      const settings = Settings(subtitleTint: SubtitleTint.yellow, subtitleScale: 1.2);
+      final picture = await fakeFilmPicture(t, scene: FilmScene.seaDusk);
+      await shoot(
+        t,
+        'booth_timing_look_$device',
+        FakePlayer(film: picture, settings: settings),
+        size: size,
+        platform: platform,
+        overrides: _open(
+          _film(
+            threading: const ThreadingState(phase: LeaderPhase.done, attached: _attached),
+            started: true,
+            delayMs: 350,
+            audioDelayMs: -150,
+            playback: _attachedPlayback,
+            external: const {_subtitlePath: '4'},
+          ),
+          settings: settings,
+          panel: true,
+        ),
+        act: (t) => _show(t, 'Subtitles too early or late?'),
       );
     });
 
@@ -324,35 +358,15 @@ void main() {
     });
   }
 
-  testWidgets('subtitle options, timing and look, phone', (t) async {
-    await shoot(
-      t,
-      'booth_timing_look_phone',
-      _over(const BoothSheet()),
-      size: kPhone,
-      platform: TargetPlatform.android,
-      overrides: _open(
-        _film(
-          threading: const ThreadingState(phase: LeaderPhase.done, attached: _attached),
-          started: true,
-          delayMs: 350,
-          audioDelayMs: -150,
-          playback: _attachedPlayback,
-          external: const {_subtitlePath: '4'},
-        ),
-        settings: const Settings(subtitleTint: SubtitleTint.yellow, subtitleScale: 1.2),
-      ),
-      act: (t) => _show(t, 'Subtitles too early or late?'),
-    );
-  });
-
   testWidgets('subtitle options, the sound out of step, desktop', (t) async {
+    final picture = await fakeFilmPicture(t, scene: FilmScene.cityDay);
     await shoot(
       t,
       'booth_sound_desktop',
-      _over(const BoothSheet()),
+      FakePlayer(film: picture),
       platform: TargetPlatform.windows,
       overrides: _open(
+        panel: true,
         _film(
           threading: const ThreadingState(phase: LeaderPhase.done, attached: _attached),
           started: true,
@@ -362,6 +376,22 @@ void main() {
         ),
       ),
       act: (t) => _show(t, 'Sound too early or late?'),
+    );
+  });
+
+  // A menu row can open the panel at its search: that part is at the top as it arrives.
+  testWidgets('subtitle options, opened at the search, phone landscape', (t) async {
+    final picture = await fakeFilmPicture(t, scene: FilmScene.neon);
+    await shoot(
+      t,
+      'booth_search_phone_landscape',
+      FakePlayer(film: picture),
+      size: kPhoneLandscape,
+      platform: TargetPlatform.android,
+      overrides: [
+        ..._open(_film(threading: _pickOne, started: true), panel: true),
+        boothStartProvider.overrideWith(() => FixedBoothStart(BoothSection.search)),
+      ],
     );
   });
 

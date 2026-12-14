@@ -236,6 +236,79 @@ void main() {
     expect(tester.getSize(find.byType(Tag)).width, lessThanOrEqualTo(90));
   });
 
+  group('elevation by room', () {
+    House house({required bool matinee}) => House(
+      palette: matinee ? Tokens.matinee : Tokens.auditorium,
+      matinee: matinee,
+      house: const AlwaysStoppedAnimation(1),
+      reducedMotion: true,
+      child: const SizedBox.shrink(),
+    );
+
+    test('by night the shadows are the deep ones and a card is a wash with a hairline', () {
+      final night = house(matinee: false);
+      expect(night.shadow1, same(Tokens.shadow1));
+      expect(night.shadow2, same(Tokens.shadow2));
+      expect(night.shadow3, same(Tokens.shadow3));
+      final card = night.cardDecoration();
+      expect(card.color, Tokens.auditorium.surface.withValues(alpha: 0.6));
+      expect(card.boxShadow, isNull);
+      expect(card.border, Border.all(color: Tokens.auditorium.border));
+    });
+
+    test('by day a card is lighter than the wall and casts a soft shadow, always downward', () {
+      final day = house(matinee: true);
+      expect(day.cardColor, Tokens.matinee.bgElevated);
+      expect(day.cardColor.computeLuminance(), greaterThan(Tokens.matinee.bg.computeLuminance()));
+      final card = day.cardDecoration();
+      expect(card.color, Tokens.matinee.bgElevated);
+      expect(card.boxShadow, isNotEmpty);
+      // docs/DESIGN.md §6: 0.12 / 0.16 / 0.22 by day, each step deeper than the last.
+      final alphas = [
+        for (final s in [day.shadow1, day.shadow2, day.shadow3]) (s.single.color.a * 100).round(),
+      ];
+      expect(alphas, [12, 16, 22]);
+      for (final s in [day.shadow1, day.shadow2, day.shadow3]) {
+        expect(s.single.offset.dx, 0);
+        expect(s.single.offset.dy, greaterThan(0));
+      }
+      expect(day.cardDecoration(lit: true).boxShadow, day.shadow2);
+    });
+
+    testWidgets("the chosen option of a segmented choice casts the room's shadow by day", (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: House(
+            palette: Tokens.matinee,
+            matinee: true,
+            house: const AlwaysStoppedAnimation(1),
+            reducedMotion: true,
+            child: Scaffold(
+              body: Center(
+                child: SegmentedChoice<String>(
+                  value: 'a',
+                  segments: const [Segment('a', 'One'), Segment('b', 'Two')],
+                  onChanged: (_) {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      BoxDecoration pill(String label) =>
+          tester
+                  .widget<AnimatedContainer>(
+                    find.ancestor(of: find.text(label), matching: find.byType(AnimatedContainer)),
+                  )
+                  .decoration!
+              as BoxDecoration;
+      expect(pill('One').boxShadow, isNotEmpty);
+      expect(pill('Two').boxShadow, isNull);
+    });
+  });
+
   testWidgets('speaks the sync rule value in words', (tester) async {
     await tester.pumpWidget(
       room(SizedBox(width: 400, child: SyncRule(delayMs: 350, onChanged: (_) {}))),

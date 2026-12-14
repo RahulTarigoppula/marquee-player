@@ -1,6 +1,7 @@
-// The app shell: one room at a time, and ONE AnimationController for the house lights.
+// The app shell: one room at a time, ONE AnimationController for the house lights, and the
+// opening flight (the tapped card's picture becoming the film) drawn above the rooms.
 import 'dart:async';
-import 'dart:io' show Platform;
+import 'dart:io' show FileSystemEntity, Platform;
 
 import 'package:clock/clock.dart';
 import 'package:desktop_drop/desktop_drop.dart';
@@ -11,13 +12,17 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'engine/filename.dart';
 import 'engine/models/settings.dart';
 import 'platform/files.dart';
+import 'platform/marks.dart';
 import 'platform/pip.dart';
 import 'platform/window.dart';
+import 'state/display_mode.dart';
 import 'state/library.dart';
 import 'state/notice.dart';
 import 'state/now_playing.dart';
+import 'state/open_flight.dart';
 import 'state/providers.dart';
 import 'state/session.dart';
+import 'state/thumbnails.dart';
 import 'state/updates.dart';
 import 'theme/house.dart';
 import 'theme/tokens.dart';
@@ -25,6 +30,15 @@ import 'ui/auditorium/auditorium_screen.dart';
 import 'ui/components/room.dart';
 import 'ui/lobby/lobby_screen.dart';
 import 'ui/ticket_office/ticket_office_screen.dart';
+
+/// The most decoded pictures Home may keep on a phone (Flutter's own limit is 100 MB). A
+/// card's picture is a fraction of a megabyte, so the whole first screen stays decoded while
+/// a film plays and Home comes back complete; next to a video decoder's several hundred
+/// megabytes this is small.
+const int kAndroidImageCacheBytes = 48 << 20;
+
+/// How long the room being left takes to fade away above the player's.
+const Duration kRoomToFilm = Duration(milliseconds: 160);
 
 class MarqueeApp extends ConsumerWidget {
   const MarqueeApp({super.key});
@@ -110,6 +124,9 @@ class _HouseLightsState extends ConsumerState<HouseLights> with SingleTickerProv
     ref.read(autoUpdateCheckProvider);
     // Android: the lock screen, the notification shade and headset buttons follow the film.
     ref.read(nowPlayingProvider);
+    // Android: the screen's refresh rate follows the film too. Listened to, not just read: a
+    // provider that something watched and then let go would stop following the session.
+    ref.listenManual(displayModeProvider, (_, _) {});
     // A PiP window that closes is followed at once by the app stopping: remember when, so
     // [_paused] can tell "the viewer closed the film" from "the screen went off".
     ref.listenManual(pipProvider, (was, now) {
@@ -123,13 +140,56 @@ class _HouseLightsState extends ConsumerState<HouseLights> with SingleTickerProv
         ref.read(sessionProvider.notifier).pauseUnseen();
       }
     });
-    // The Lobby's pictures are no use behind a film, and libmpv wants the memory.
-    ref.listenManual(roomProvider, (_, room) {
-      if (room == Room.auditorium) PaintingBinding.instance.imageCache.clear();
+    // Home's pictures stay decoded behind a film, so Home comes back whole instead of card by
+    // card. A phone gets a bound, set once; a PC has the memory and keeps Flutter's own.
+    if (Platform.isAndroid) {
+      PaintingBinding.instance.imageCache.maximumSizeBytes = kAndroidImageCacheBytes;
+    }
+    ref.listenManual(roomProvider, (was, room) {
+      if (was == Room.auditorium && room == Room.lobby) {
+        // Home arrives through a fade that starts from nothing: its first frame builds it and
+        // lays it out, the one after is the first that draws it. Marked after that one.
+        final frames = WidgetsBinding.instance;
+        frames.addPostFrameCallback((_) {
+          frames.addPostFrameCallback((_) => mark(Mark.lobbyFrame));
+        });
+      }
+      _homeReady();
     });
+    _homeWatch
+      ..add(ref.listenManual(lobbyViewProvider, (_, _) => _homeReady()))
+      ..add(ref.listenManual(libraryProvider, (_, _) => _homeReady()));
+    _homeReady();
   }
 
   DateTime? _pipEndedAt;
+
+  bool _homeMarked = false;
+  final _homeWatch = <ProviderSubscription<Object?>>[];
+
+  /// Marks the first time Home shows its content after start-up: the same "not loading" the
+  /// Lobby itself goes by (lobby_screen.dart), noted after the frame that draws it.
+  void _homeReady() {
+    if (_homeMarked || ref.read(roomProvider) != Room.lobby) return;
+    final view = ref.read(lobbyViewProvider);
+    final library = ref.read(libraryProvider);
+    final onLibrary = view.value?.tab == LobbyTab.library;
+    final loading =
+        (!view.hasValue && !view.hasError) ||
+        (!onLibrary && !library.hasValue && !library.hasError);
+    if (loading) return;
+    _homeMarked = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) => mark(Mark.homeReady));
+    // Not from inside their own callback: the two listeners are let go a moment later.
+    scheduleMicrotask(_stopHomeWatch);
+  }
+
+  void _stopHomeWatch() {
+    for (final sub in _homeWatch) {
+      sub.close();
+    }
+    _homeWatch.clear();
+  }
 
   void _away() => ref.read(deviceLibraryProvider.notifier).wentAway();
 
@@ -152,6 +212,7 @@ class _HouseLightsState extends ConsumerState<HouseLights> with SingleTickerProv
   @override
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_globalKeys);
+    _stopHomeWatch();
     _lifecycle.dispose();
     onWindowClosing = null;
     houseController.dispose();
@@ -182,20 +243,33 @@ class _HouseLightsState extends ConsumerState<HouseLights> with SingleTickerProv
 
   Future<void> _drop(DropDoneDetails d) async {
     setState(() => _dragOver = false);
-    final path = d.files.firstOrNull?.path;
-    if (path == null) return;
+    final paths = [
+      for (final f in d.files)
+        if (f.path.isNotEmpty) f.path,
+    ];
+    if (paths.isEmpty) return;
     unawaited(focusWindow());
     final session = ref.read(sessionProvider.notifier);
-    if (isSubtitleFile(path)) {
+    final videos = [
+      for (final path in paths)
+        if (!isSubtitleFile(path)) path,
+    ];
+    if (videos.isEmpty) {
       // A subtitle dropped on the picture attaches to the film; anywhere else it is no film.
       if (ref.read(sessionProvider) != null) {
-        await session.loadSubtitleFile(path);
+        await session.loadSubtitleFile(paths.first);
       } else {
         ref.read(noticeProvider.notifier).show('Drop a video first, then its subtitles.');
       }
       return;
     }
-    await session.openLocator(path);
+    // One video opens as it always has. Several, or a folder, play in the order they were
+    // dropped (a folder: its videos by name), with Next and Previous moving through them.
+    if (videos.length == 1 && !await FileSystemEntity.isDirectory(videos.single)) {
+      await session.openLocator(videos.single);
+    } else {
+      await session.openQueue(videos);
+    }
   }
 
   @override
@@ -252,23 +326,25 @@ class _HouseLightsState extends ConsumerState<HouseLights> with SingleTickerProv
               children: [
                 Column(
                   children: [
-                    if (Platform.isWindows && !ref.watch(fullscreenProvider)) const WindowBar(),
+                    if (Platform.isWindows && !ref.watch(fullscreenProvider))
+                      WindowBar(
+                        // The strip names the video while the player has the room.
+                        title: inAuditorium
+                            ? ref.watch(sessionProvider.select((s) => s?.displayTitle))
+                            : null,
+                      ),
                     Expanded(
                       child: DropTarget(
                         onDragEntered: (_) => setState(() => _dragOver = true),
                         onDragExited: (_) => setState(() => _dragOver = false),
                         onDragDone: (d) => unawaited(_drop(d)),
-                        child: AnimatedSwitcher(
-                          duration: reduced ? const Duration(milliseconds: 240) : Tokens.durSlow,
-                          switchInCurve: Tokens.easeOut,
-                          child: switch (room) {
-                            Room.lobby => LobbyScreen(
-                              key: const ValueKey('lobby'),
-                              dragOver: _dragOver,
-                            ),
-                            Room.auditorium => const AuditoriumScreen(key: ValueKey('auditorium')),
-                            Room.ticketOffice => const TicketOfficeScreen(key: ValueKey('office')),
-                          },
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            RoomSwitcher(room: room, dragOver: _dragOver),
+                            // Above the rooms, never in their way: it takes no touch.
+                            const FlightLayer(),
+                          ],
                         ),
                       ),
                     ),
@@ -278,6 +354,297 @@ class _HouseLightsState extends ConsumerState<HouseLights> with SingleTickerProv
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// One room at a time, and how one gives way to the next.
+///
+/// Into the player: the film's room is there at once, whole, underneath. The room being left
+/// fades away above it in [kRoomToFilm], with its own animations stopped, and is dropped
+/// sooner if the film draws its first picture first. So the film's first frames are drawn
+/// alone, never through a fade, and never over a second room that is still animating.
+///
+/// Everywhere else (back to Home, to Settings and back) the new room fades in above the old
+/// one in 240 ms, and the old one leaves the tree when it has.
+class RoomSwitcher extends ConsumerStatefulWidget {
+  final Room room;
+
+  /// A file is being dragged over the window (the Lobby widens its beam).
+  final bool dragOver;
+  const RoomSwitcher({super.key, required this.room, this.dragOver = false});
+
+  @override
+  ConsumerState<RoomSwitcher> createState() => _RoomSwitcherState();
+}
+
+class _RoomSwitcherState extends ConsumerState<RoomSwitcher> with SingleTickerProviderStateMixin {
+  late final AnimationController _turn = AnimationController(vsync: this, value: 1);
+  late final Animation<double> _in = CurvedAnimation(parent: _turn, curve: Tokens.easeOut);
+  late final Animation<double> _out = ReverseAnimation(_in);
+
+  /// The room on its way out, while it still is.
+  Room? _leaving;
+
+  @override
+  void initState() {
+    super.initState();
+    _turn.addStatusListener((status) {
+      if (status == AnimationStatus.completed && _leaving != null && mounted) {
+        setState(() => _leaving = null);
+      }
+    });
+  }
+
+  @override
+  void didUpdateWidget(RoomSwitcher old) {
+    super.didUpdateWidget(old);
+    if (old.room == widget.room) return;
+    // A third room asked for mid-change: the oldest one is simply gone.
+    _leaving = old.room;
+    _turn.duration = widget.room == Room.auditorium ? kRoomToFilm : Tokens.durBase;
+    unawaited(_turn.forward(from: 0));
+  }
+
+  @override
+  void dispose() {
+    _turn.dispose();
+    super.dispose();
+  }
+
+  Widget _slot(Room room, {required bool current, Animation<double>? opacity}) => _RoomSlot(
+    key: ValueKey(room),
+    current: current,
+    opacity: opacity ?? kAlwaysCompleteAnimation,
+    child: switch (room) {
+      Room.lobby => LobbyScreen(key: const ValueKey('lobby'), dragOver: widget.dragOver),
+      Room.auditorium => const AuditoriumScreen(key: ValueKey('auditorium')),
+      Room.ticketOffice => const TicketOfficeScreen(key: ValueKey('office')),
+    },
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final room = widget.room;
+    final leaving = _leaving;
+    final toFilm = room == Room.auditorium;
+    // The film has a picture: whatever is still fading above it goes now.
+    ref.listen(firstPictureProvider, (_, drawn) {
+      if (drawn && _leaving != null && widget.room == Room.auditorium) _turn.value = 1;
+    });
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        if (leaving == null)
+          _slot(room, current: true)
+        else if (toFilm) ...[
+          _slot(room, current: true),
+          _slot(leaving, current: false, opacity: _out),
+        ] else ...[
+          _slot(leaving, current: false),
+          _slot(room, current: true, opacity: _in),
+        ],
+      ],
+    );
+  }
+}
+
+/// One room in the switcher. The same wrappers whether it is arriving, at rest or leaving, so
+/// a room keeps its state through all three. A room that is leaving takes no touch, is not
+/// read out, and has its tickers stopped (the Lobby's beam must not animate under a film).
+class _RoomSlot extends StatelessWidget {
+  final bool current;
+  final Animation<double> opacity;
+  final Widget child;
+  const _RoomSlot({super.key, required this.current, required this.opacity, required this.child});
+
+  @override
+  Widget build(BuildContext context) => TickerMode(
+    enabled: current,
+    child: IgnorePointer(
+      ignoring: !current,
+      child: ExcludeSemantics(
+        excluding: !current,
+        child: FadeTransition(opacity: opacity, child: child),
+      ),
+    ),
+  );
+}
+
+/// The opening flight: the picture of the card that was tapped travels to where the film
+/// will be drawn (the film's shape, fitted to the room), its corners squaring off on the way,
+/// and waits there as a still. It fades away when the film draws its first picture, when the
+/// opening countdown comes up instead, when the film cannot open, or after [kFlightCap],
+/// whichever is first. See lib/state/open_flight.dart.
+///
+/// It is only ever a picture above the rooms: it takes no touch, is not read out, and nothing
+/// waits for it. With no flight started (a key, "Open with", the next episode) and with
+/// reduced motion it draws nothing at all.
+class FlightLayer extends ConsumerStatefulWidget {
+  const FlightLayer({super.key});
+
+  /// The still, for tests.
+  static const frameKey = ValueKey<String>('flight-frame');
+
+  /// Where a film of [aspect] (width over height) is drawn in a room of [room]: as large as
+  /// fits, centred. The flight lands here.
+  static Rect pictureRect(Size room, double aspect) {
+    var width = room.width;
+    var height = width / aspect;
+    if (height > room.height) {
+      height = room.height;
+      width = height * aspect;
+    }
+    return Rect.fromLTWH((room.width - width) / 2, (room.height - height) / 2, width, height);
+  }
+
+  @override
+  ConsumerState<FlightLayer> createState() => _FlightLayerState();
+}
+
+class _FlightLayerState extends ConsumerState<FlightLayer> with TickerProviderStateMixin {
+  late final AnimationController _travel = AnimationController(
+    vsync: this,
+    duration: kFlightTravel,
+  );
+  late final AnimationController _fade = AnimationController(vsync: this, duration: kFlightFade);
+
+  /// The flight being drawn. Kept while its still fades, after the provider has let go.
+  OpenFlight? _flight;
+
+  /// Where the card's picture was, in this layer's own coordinates.
+  Rect _from = Rect.zero;
+  Timer? _cap;
+
+  @override
+  void initState() {
+    super.initState();
+    _travel.addStatusListener((status) {
+      // Landed, and the player's room never came: the film could not open (or is taking its
+      // time). A still must not sit over Home.
+      if (status == AnimationStatus.completed && ref.read(roomProvider) != Room.auditorium) {
+        _leave();
+      }
+    });
+    _fade.addStatusListener((status) {
+      if (status == AnimationStatus.dismissed) _landed();
+    });
+  }
+
+  @override
+  void dispose() {
+    _cap?.cancel();
+    _travel.dispose();
+    _fade.dispose();
+    super.dispose();
+  }
+
+  void _begin(OpenFlight flight) {
+    _cap?.cancel();
+    _cap = Timer(kFlightCap, _leave);
+    final box = context.findRenderObject();
+    final from = box is RenderBox && box.hasSize
+        ? box.globalToLocal(flight.from.topLeft) & flight.from.size
+        : flight.from;
+    setState(() {
+      _flight = flight;
+      _from = from;
+    });
+    _fade.value = 1;
+    unawaited(_travel.forward(from: 0));
+  }
+
+  /// The still fades away from wherever it is. Never a cut.
+  void _leave() {
+    _cap?.cancel();
+    if (_flight == null || _fade.status == AnimationStatus.reverse) return;
+    unawaited(_fade.reverse());
+  }
+
+  /// Faded out: nothing is drawn, and the provider is told (unless a newer flight has begun).
+  void _landed() {
+    final done = _flight;
+    if (done == null || !mounted) return;
+    _travel.stop();
+    setState(() => _flight = null);
+    _release(done);
+  }
+
+  /// Not from inside the provider's own callback: a moment later, and only if it still holds
+  /// this very flight.
+  void _release(OpenFlight flight) => scheduleMicrotask(() {
+    if (mounted && ref.read(openFlightProvider)?.serial == flight.serial) {
+      ref.read(openFlightProvider.notifier).clear();
+    }
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final reduced = House.of(context).reducedMotion;
+    ref
+      ..listen(openFlightProvider, (_, flight) {
+        if (flight == null) {
+          _leave();
+        } else if (reduced) {
+          _release(flight); // reduced motion: no flight, the rooms just cross-fade
+        } else {
+          _begin(flight);
+        }
+      })
+      ..listen(firstPictureProvider, (_, drawn) {
+        if (drawn) _leave();
+      })
+      // The countdown is a screen to read and act on: the still does not sit over it.
+      ..listen(leaderDueProvider, (_, due) {
+        if (due) _leave();
+      })
+      ..listen(sessionProvider.select((s) => s?.error != null), (_, failed) {
+        if (failed) _leave();
+      })
+      ..listen(roomProvider, (was, room) {
+        if (was == Room.auditorium && room != Room.auditorium) _leave();
+      });
+    final flight = _flight;
+    if (flight == null || reduced) return const SizedBox.shrink();
+    return IgnorePointer(
+      child: ExcludeSemantics(
+        child: LayoutBuilder(
+          builder: (context, box) {
+            final to = FlightLayer.pictureRect(box.biggest, flight.aspect);
+            return AnimatedBuilder(
+              animation: _travel,
+              builder: (context, child) {
+                final t = Tokens.easeOut.transform(_travel.value);
+                return Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Positioned.fromRect(
+                      rect: Rect.lerp(_from, to, t)!,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(Tokens.radiusLg * (1 - t)),
+                        child: child,
+                      ),
+                    ),
+                  ],
+                );
+              },
+              child: FadeTransition(
+                opacity: _fade,
+                child: Image(
+                  key: FlightLayer.frameKey,
+                  // The picture the card drew, so it is already decoded: no blank first frame.
+                  image: thumbnailImage(flight.frame),
+                  fit: BoxFit.cover,
+                  gaplessPlayback: true,
+                  filterQuality: FilterQuality.medium,
+                  excludeFromSemantics: true,
+                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                ),
+              ),
+            );
+          },
         ),
       ),
     );

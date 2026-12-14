@@ -1,7 +1,8 @@
 // What a video can do from its menu. In the Library: play, play from the start, show its
-// details, show in its folder (Windows), share (Android), forget where it stopped. On a Home
-// card: the same play, start over and details, and remove the card. Both menus are drawn by
-// [showHouseMenu], so they look and read alike. Kept apart from the layout, like
+// details, show in its folder (Windows), share (Android), mark it as watched or not, forget
+// where it stopped. A folder: play from the first video not watched, mark all as watched, hide
+// it. On a Home card: the same play, start over and details, and remove the card. Every menu is
+// drawn by [showHouseMenu], so they look and read alike. Kept apart from the layout, like
 // lobby_actions.dart.
 import 'dart:async';
 
@@ -36,11 +37,25 @@ class MenuChoice<T> {
   const MenuChoice(this.value, this.icon, this.text, {this.danger = false, this.checked = false});
 }
 
+/// A run of lines in a pop-up menu under a small heading ("Sort by", "Show").
+class MenuGroup<T> {
+  final String? title;
+  final List<MenuChoice<T>> choices;
+  const MenuGroup(this.choices, {this.title});
+}
+
 /// The Lobby's pop-up menu (the card menu's look) at [globalPosition]; null when dismissed.
 Future<T?> showHouseMenu<T>(
   BuildContext context,
   Offset globalPosition,
   List<MenuChoice<T>> choices,
+) => showHouseMenuGroups<T>(context, globalPosition, [MenuGroup(choices)]);
+
+/// The same menu in [groups], each under its heading with a hairline between two.
+Future<T?> showHouseMenuGroups<T>(
+  BuildContext context,
+  Offset globalPosition,
+  List<MenuGroup<T>> groups,
 ) {
   final house = House.of(context);
   final p = house.palette;
@@ -51,41 +66,58 @@ Future<T?> showHouseMenu<T>(
     position: RelativeRect.fromRect(at & const Size(1, 1), Offset.zero & overlay.size),
     constraints: const BoxConstraints(minWidth: 220),
     items: [
-      for (final c in choices)
-        PopupMenuItem<T>(
-          value: c.value,
-          height: 48,
-          child: house.carry(
-            Builder(
-              builder: (context) {
-                final color = c.danger ? (house.matinee ? p.danger : p.accent2Lit) : null;
-                return Row(
-                  children: [
-                    LucideIcon(
-                      c.checked ? 'check' : c.icon,
-                      color: color ?? (c.checked ? p.accent : p.inkMuted),
-                      size: 18,
-                    ),
-                    const SizedBox(width: Tokens.space3),
-                    Flexible(
-                      child: Text(
-                        c.text,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Txt.body(
-                          Tokens.textBase,
-                          color ?? p.ink,
-                          weight: c.checked ? FontWeight.w600 : FontWeight.w400,
-                        ),
-                      ),
-                    ),
-                  ],
-                );
-              },
+      for (final (n, g) in groups.indexed) ...[
+        if (n > 0) const PopupMenuDivider(height: Tokens.space2),
+        if (g.title != null)
+          // A heading, not a choice: it takes no tap and no focus.
+          PopupMenuItem<T>(
+            enabled: false,
+            height: 32,
+            child: Semantics(
+              header: true,
+              child: Text(g.title!.toUpperCase(), style: Txt.label(p.inkFaint)),
             ),
           ),
-        ),
+        for (final c in g.choices) _menuLine(house, c),
+      ],
     ],
+  );
+}
+
+PopupMenuItem<T> _menuLine<T>(House house, MenuChoice<T> c) {
+  final p = house.palette;
+  return PopupMenuItem<T>(
+    value: c.value,
+    height: 48,
+    child: house.carry(
+      Builder(
+        builder: (context) {
+          final color = c.danger ? (house.matinee ? p.danger : p.accent2Lit) : null;
+          return Row(
+            children: [
+              LucideIcon(
+                c.checked ? 'check' : c.icon,
+                color: color ?? (c.checked ? p.accent : p.inkMuted),
+                size: 18,
+              ),
+              const SizedBox(width: Tokens.space3),
+              Flexible(
+                child: Text(
+                  c.text,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Txt.body(
+                    Tokens.textBase,
+                    color ?? p.ink,
+                    weight: c.checked ? FontWeight.w600 : FontWeight.w400,
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    ),
   );
 }
 
@@ -121,7 +153,8 @@ Future<void> openLibraryItem(WidgetRef ref, LibraryItem item, {bool fromStart = 
     unawaited(library.refresh());
     return;
   }
-  await session.open(file);
+  // The file was looked at a moment ago: the session need not ask the disk again.
+  await session.open(file, verified: true);
 }
 
 /// The first line of either menu: what a tap on the card itself would do.
@@ -131,7 +164,7 @@ String _playLine(LobbyCard? card) {
   return card?.finished ?? false ? 'Play again' : 'Play';
 }
 
-enum ItemAction { play, restart, details, reveal, share, forget }
+enum ItemAction { play, restart, details, reveal, share, watched, forget }
 
 /// The video menu (right click, long press, or the more button).
 Future<void> showItemMenu(
@@ -144,6 +177,7 @@ Future<void> showItemMenu(
   final source = ref.read(librarySourceProvider);
   final notice = ref.read(noticeProvider.notifier);
   final pending = ref.read(pendingRemovalsProvider.notifier);
+  final library = ref.read(deviceLibraryProvider.notifier);
   final resume = card == null ? null : resumeMs(card);
   // The last line takes the video out of the play history: it stays in the Library, so the
   // line says what the viewer loses (their place, or the watched tick), in ordinary ink.
@@ -156,6 +190,8 @@ Future<void> showItemMenu(
       const MenuChoice(ItemAction.reveal, 'folder-open', 'Show in folder')
     else
       const MenuChoice(ItemAction.share, 'share-2', 'Share'),
+    // Watched somewhere else, or not worth finishing: ticked off without playing it.
+    if (!watched) const MenuChoice(ItemAction.watched, 'check', 'Mark as watched'),
     if (card != null)
       MenuChoice(
         ItemAction.forget,
@@ -180,6 +216,9 @@ Future<void> showItemMenu(
       if (!await revealInFolder(item.locator)) notice.show("The folder couldn't be opened.");
     case ItemAction.share:
       if (!await shareVideo(item.locator, item.name)) notice.show("That video couldn't be shared.");
+    case ItemAction.watched:
+      // Says so itself, with an Undo.
+      await library.markWatched([item]);
     case ItemAction.forget:
       if (card != null) {
         final title = libraryTitle(item.name);
@@ -192,6 +231,54 @@ Future<void> showItemMenu(
       }
   }
 }
+
+enum FolderAction { play, markWatched, hide }
+
+/// A folder's menu (right click, long press, or the more button): start where the viewer is
+/// in it, tick all of it off, or put it away. Nothing here is red: nothing is deleted.
+Future<void> showFolderMenu(
+  BuildContext context,
+  WidgetRef ref,
+  LibraryFolder folder,
+  Offset globalPosition,
+) async {
+  final library = ref.read(deviceLibraryProvider.notifier);
+  final items = ref.read(deviceLibraryProvider).value?.items ?? const <LibraryItem>[];
+  final first = firstUnwatched(items, ref.read(libraryHistoryProvider), folder.path);
+  final choice = await showHouseMenu<FolderAction>(context, globalPosition, [
+    if (first != null)
+      const MenuChoice(FolderAction.play, 'play', 'Play from the first not watched'),
+    if (folder.watched < folder.count)
+      const MenuChoice(FolderAction.markWatched, 'check', 'Mark all as watched'),
+    const MenuChoice(FolderAction.hide, 'minus', 'Hide this folder'),
+  ]);
+  if (choice == null || !context.mounted) return;
+  switch (choice) {
+    case FolderAction.play:
+      if (first != null) await openLibraryItem(ref, first);
+    case FolderAction.markWatched:
+      await library.markFolderWatched(folder.path);
+    case FolderAction.hide:
+      await hideLibraryFolder(ref, folder);
+  }
+}
+
+/// Puts [folder] away and says so, with the way back: Undo now, Settings later.
+Future<void> hideLibraryFolder(WidgetRef ref, LibraryFolder folder) async {
+  final library = ref.read(deviceLibraryProvider.notifier);
+  final notice = ref.read(noticeProvider.notifier);
+  await library.hideFolder(folder.path);
+  final name = folder.name.isEmpty ? 'Videos' : folder.name;
+  notice.show(
+    '$name is hidden. Settings › Library brings it back.',
+    actionLabel: 'Undo',
+    onAction: () => unawaited(library.showFolder(folder.path)),
+    duration: kHideUndoWindow,
+  );
+}
+
+/// "Hide this folder" can be taken back from its notice for this long.
+const Duration kHideUndoWindow = Duration(seconds: 6);
 
 enum CardAction { play, restart, details, remove }
 

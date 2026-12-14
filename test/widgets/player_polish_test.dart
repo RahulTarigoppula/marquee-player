@@ -6,9 +6,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:marquee/theme/house.dart';
 import 'package:marquee/theme/tokens.dart';
+import 'package:marquee/ui/auditorium/controls/controls_bar.dart';
 import 'package:marquee/ui/auditorium/controls/widgets.dart';
 import 'package:marquee/ui/auditorium/menu_panel.dart'
     show attachedSubtitleLabel, delayLabel, trackName;
+import 'package:marquee/ui/components/film_gate.dart';
 import 'package:marquee/ui/components/sync_rule.dart';
 
 Widget room(Widget child) => MaterialApp(
@@ -169,6 +171,9 @@ void main() {
     expect(find.text('Forward 15 s'), findsOneWidget);
     expect(find.text('Brightness'), findsOneWidget);
     expect(find.text('Go back or forward'), findsOneWidget);
+    // The seek bar's small steps are explained here and nowhere else.
+    expect(find.text('On the seek bar: slide up for small steps'), findsOneWidget);
+    expect(kFineSeekHint, 'On the seek bar: slide up for small steps');
 
     await t.tap(find.text('Got it'));
     expect(done, 1);
@@ -182,4 +187,135 @@ void main() {
     expect(find.text('Volume'), findsOneWidget);
     expect(find.text('Back 10 s'), findsOneWidget);
   });
+
+  // A phone's play button is in the middle of the picture whatever is either side of it.
+  for (final (name, previous, next) in [
+    ('neither', false, false),
+    ('next only', false, true),
+    ('previous only', true, false),
+    ('both', true, true),
+  ]) {
+    testWidgets('the play button is in the middle of the room with $name', (t) async {
+      t.view.physicalSize = const Size(640, 360);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.reset);
+      await t.pumpWidget(
+        room(
+          AuditoriumControls(
+            data: ControlsData(
+              title: 'Frieren S01E05',
+              position: 62,
+              duration: 1440,
+              playing: true,
+              desktop: false,
+              hasPrevious: previous,
+              hasNext: next,
+            ),
+            actions: _withNeighbours(),
+          ),
+        ),
+      );
+      expect(find.byType(PlayButton), findsOneWidget);
+      expect(t.getCenter(find.byType(PlayButton)).dx, closeTo(320, 0.5));
+      expect(find.byTooltip('Previous file'), previous ? findsOneWidget : findsNothing);
+      expect(find.byTooltip('Next file'), next ? findsOneWidget : findsNothing);
+    });
+  }
+
+  testWidgets('the captions button counts what was found, until a subtitle is showing', (t) async {
+    t.view.physicalSize = const Size(640, 360);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    Widget bar({required bool hasSubtitle, bool busy = false}) => room(
+      AuditoriumControls(
+        data: ControlsData(
+          title: 'Frieren S01E05',
+          position: 62,
+          duration: 1440,
+          desktop: false,
+          hasSubtitle: hasSubtitle,
+          subtitleOffers: 3,
+          subtitlesBusy: busy,
+        ),
+        actions: ControlsActions.none(),
+      ),
+    );
+    await t.pumpWidget(bar(hasSubtitle: false));
+    expect(find.byTooltip('Subtitles (S): 3 found online'), findsOneWidget);
+    expect(find.descendant(of: find.byType(CtlBadge), matching: find.text('3')), findsOneWidget);
+
+    await t.pumpWidget(bar(hasSubtitle: true));
+    expect(find.byTooltip('Subtitles (S)'), findsOneWidget);
+    expect(find.descendant(of: find.byType(CtlBadge), matching: find.text('3')), findsNothing);
+
+    // A search still running says so instead of a number.
+    await t.pumpWidget(bar(hasSubtitle: false, busy: true));
+    expect(find.byTooltip('Subtitles (S): looking for subtitles'), findsOneWidget);
+    expect(find.descendant(of: find.byType(CtlBadge), matching: find.text('3')), findsNothing);
+  });
+
+  testWidgets('a phone shows its two times at the ends of the seek bar', (t) async {
+    t.view.physicalSize = const Size(640, 360);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.reset);
+    var toggled = 0;
+    await t.pumpWidget(
+      room(
+        AuditoriumControls(
+          data: const ControlsData(
+            title: 'Frieren S01E05',
+            position: 62,
+            duration: 1440,
+            desktop: false,
+            showRemaining: true,
+          ),
+          actions: ControlsActions(
+            onBack: () {},
+            onPlayPause: () {},
+            onMute: () {},
+            onFullscreen: () {},
+            onToggleSync: () {},
+            onSeekBy: (_) {},
+            onSeek: (_) {},
+            onScrub: (_) {},
+            onScrubEnd: () {},
+            onVolume: (_) {},
+            onMenu: (_) {},
+            onToggleClock: () => toggled++,
+          ),
+        ),
+      ),
+    );
+    final gate = t.getRect(find.byType(FilmGate));
+    expect(t.getCenter(find.text('1:02')).dx, lessThan(gate.left));
+    expect(t.getCenter(find.text('-22:58')).dx, greaterThan(gate.right));
+    // The one clock of the desktop bar is not drawn as well.
+    expect(find.text('1:02 / -22:58'), findsNothing);
+    await t.tap(find.text('-22:58'));
+    expect(toggled, 1);
+  });
+
+  testWidgets('a double tap washes its side and says the running total', (t) async {
+    await t.pumpWidget(room(const SeekWash(forward: true, total: 20)));
+    expect(find.text('+20 s'), findsOneWidget);
+    await t.pumpWidget(room(const SeekWash(forward: false, total: 30, serial: 1)));
+    expect(find.text('-30 s'), findsOneWidget);
+  });
 }
+
+/// A phone's actions with a previous and a next video to go to.
+ControlsActions _withNeighbours() => ControlsActions(
+  onBack: () {},
+  onPlayPause: () {},
+  onMute: () {},
+  onFullscreen: () {},
+  onToggleSync: () {},
+  onSeekBy: (_) {},
+  onSeek: (_) {},
+  onScrub: (_) {},
+  onScrubEnd: () {},
+  onVolume: (_) {},
+  onMenu: (_) {},
+  onPrevious: () {},
+  onNext: () {},
+);

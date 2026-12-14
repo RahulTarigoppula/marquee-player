@@ -2,6 +2,10 @@
 // countdown and what it is doing, the subtitles it found, and how many downloads are left.
 // Everything on it is said in plain words: the video's own title, not a reel number; no file
 // fingerprint (Video details has it).
+//
+// It is drawn only once the film has been getting ready for a moment (kLeaderDelay): a film
+// that starts sooner goes from a black room straight to its picture. It leaves by fading over
+// the film's first picture, never by a cut.
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -12,6 +16,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../engine/models/models.dart';
 import '../../engine/sentences.dart';
 import '../../engine/timecode.dart';
+import '../../state/open_flight.dart';
 import '../../state/providers.dart';
 import '../../state/session.dart';
 import '../../theme/house.dart';
@@ -24,17 +29,45 @@ import 'subtitle_choice.dart';
 class ThreadingOverlay extends ConsumerStatefulWidget {
   const ThreadingOverlay({super.key});
 
+  /// The fade the whole screen arrives and leaves through, for tests.
+  static const fadeKey = ValueKey<String>('opening-fade');
+
   @override
   ConsumerState<ThreadingOverlay> createState() => _ThreadingOverlayState();
 }
 
-class _ThreadingOverlayState extends ConsumerState<ThreadingOverlay> {
+class _ThreadingOverlayState extends ConsumerState<ThreadingOverlay>
+    with SingleTickerProviderStateMixin {
   LeaderPhase? _announced;
   bool _matchPopped = false;
   final _manual = TextEditingController();
 
+  // In over the black room in 120 ms; out over the film's first picture in 180.
+  late final AnimationController _fade = AnimationController(
+    vsync: this,
+    duration: Tokens.durFast,
+    reverseDuration: kFlightFade,
+  );
+
+  /// The countdown is up (drawn, or fading in). False while it fades out.
+  bool _up = false;
+
+  /// The film as it was when the countdown last had something to say: the fade-out draws
+  /// this, because by then the film itself has moved on (it is playing).
+  FilmSession? _last;
+
+  @override
+  void initState() {
+    super.initState();
+    // Faded out: nothing of the film that was opening is kept (or built) any longer.
+    _fade.addStatusListener((status) {
+      if (status == AnimationStatus.dismissed) _last = null;
+    });
+  }
+
   @override
   void dispose() {
+    _fade.dispose();
     _manual.dispose();
     super.dispose();
   }
@@ -52,7 +85,24 @@ class _ThreadingOverlayState extends ConsumerState<ThreadingOverlay> {
 
   @override
   Widget build(BuildContext context) {
-    final session = ref.watch(sessionProvider);
+    final live = ref.watch(sessionProvider);
+    final due = ref.watch(leaderDueProvider);
+    if (live == null) {
+      // The film closed: the room itself is leaving, there is nothing to fade over.
+      if (_last != null) {
+        _last = null;
+        _up = false;
+        _fade.value = 0;
+      }
+      return const SizedBox.shrink();
+    }
+    final up = live.threadingVisible && due;
+    if (up) _last = live;
+    if (up != _up) {
+      _up = up;
+      unawaited(up ? _fade.forward() : _fade.reverse());
+    }
+    final session = _last;
     if (session == null) return const SizedBox.shrink();
     final t = session.threading;
     final p = House.paletteOf(context);
@@ -61,11 +111,13 @@ class _ThreadingOverlayState extends ConsumerState<ThreadingOverlay> {
     // A phone held sideways: the countdown shrinks so it, and the words under it, fit the
     // height instead of being cut off at the bottom edge.
     final short = room.height < 520;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _announce(t, context);
-    });
+    if (up) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _announce(t, context);
+      });
+    }
     final matched = t.candidates.isNotEmpty && t.candidates.first.candidate.moviehashMatch;
-    if (matched && !_matchPopped) {
+    if (up && matched && !_matchPopped) {
       _matchPopped = true;
       if (ref.read(settingsValueProvider).haptics) unawaited(HapticFeedback.mediumImpact());
     }
@@ -124,7 +176,7 @@ class _ThreadingOverlayState extends ConsumerState<ThreadingOverlay> {
     );
 
     // The video waits, paused, behind this overlay. There is ALWAYS a way to just watch it.
-    return ColoredBox(
+    final screen = ColoredBox(
       color: p.bg.withValues(alpha: 0.94),
       child: SafeArea(
         child: Padding(
@@ -179,6 +231,22 @@ class _ThreadingOverlayState extends ConsumerState<ThreadingOverlay> {
           ),
         ),
       ),
+    );
+    return AnimatedBuilder(
+      animation: _fade,
+      child: screen,
+      builder: (context, child) {
+        if (_fade.isDismissed) return const SizedBox.shrink();
+        // On its way out it is only a picture: the film under it already has the room, so
+        // nothing here may take a tap or be read out.
+        return IgnorePointer(
+          ignoring: !_up,
+          child: ExcludeSemantics(
+            excluding: !_up,
+            child: FadeTransition(key: ThreadingOverlay.fadeKey, opacity: _fade, child: child),
+          ),
+        );
+      },
     );
   }
 

@@ -52,6 +52,9 @@ void main() {
         hwdec: 'no',
         scanMode: LibraryScanMode.folders,
         backgroundPlay: true,
+        pictureFit: 'fill',
+        pictureQuality: PictureQuality.best,
+        matchRefreshRate: false,
         gestureHintSeen: true,
       );
       final back = Settings.fromJson({...s.toJson(), 'mystery': 1});

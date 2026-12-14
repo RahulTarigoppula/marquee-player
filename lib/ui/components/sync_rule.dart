@@ -5,14 +5,22 @@
 // one sentence that says where the subtitles are now, an Earlier and a Later button either
 // side (one 50 ms step a tap, one after another while held), and Reset in plain sight once
 // the value has moved. The ruler itself still drags, and a long press on it still resets.
+//
+// Open over the picture on a phone (the bar's own rule, the one with a close button) it sits
+// where the subtitle is drawn, and it is the subtitle the viewer is watching. So it says how
+// much of the room it takes (picture_inset.dart) and the player lifts the picture above it.
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../engine/sync_rule.dart';
 import '../../theme/house.dart';
 import '../../theme/tokens.dart';
+import '../booth/picture_inset.dart';
 import 'primitives.dart';
 
 const double kPxPerDetent = 12;
@@ -44,6 +52,57 @@ class SyncRule extends StatefulWidget {
 class _SyncRuleState extends State<SyncRule> {
   double? _dragMs;
 
+  // What the picture is asked to give up (see the top of this file). Null where there is no
+  // picture to ask: the rule inside the subtitle panel, a desktop, a room with no providers.
+  PictureInsetNotifier? _insets;
+  double _lift = 0;
+
+  bool get _overPicture =>
+      widget.onClose != null &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // A rule shown on its own (a test, a preview) has no providers above it, and nothing to ask.
+    final scoped =
+        context.findAncestorWidgetOfExactType<UncontrolledProviderScope>() != null ||
+        context.findAncestorWidgetOfExactType<ProviderScope>() != null;
+    _insets = scoped
+        ? ProviderScope.containerOf(context, listen: false).read(pictureInsetProvider.notifier)
+        : null;
+  }
+
+  @override
+  void dispose() {
+    final insets = _insets;
+    // After the frame that takes the rule away: a provider is not written while widgets build.
+    if (insets != null && _lift != 0) {
+      scheduleMicrotask(() => insets.setRule(EdgeInsets.zero));
+    }
+    super.dispose();
+  }
+
+  /// Once laid out, the rule knows where its top edge is: everything from there down is
+  /// the picture's to give up, and a little more so the subtitle does not touch the rule.
+  void _claim(double roomHeight) {
+    final insets = _insets;
+    if (insets == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final box = context.findRenderObject();
+      var lift = 0.0;
+      if (_overPicture && box is RenderBox && box.hasSize) {
+        final top = box.localToGlobal(Offset.zero).dy;
+        lift = math.max(roomHeight - top + Tokens.space2, 0.0);
+      }
+      if ((lift - _lift).abs() < 0.5) return;
+      _lift = lift;
+      insets.setRule(EdgeInsets.only(bottom: lift));
+    });
+  }
+
   /// One detent earlier or later, or null at that end of the range. The step is worked out
   /// when it is taken, from the value of that moment (a held button takes many).
   VoidCallback? _step({required bool later}) {
@@ -59,6 +118,7 @@ class _SyncRuleState extends State<SyncRule> {
     final p = House.paletteOf(context);
     final ms = widget.delayMs;
     final shownMs = _dragMs ?? ms.toDouble();
+    if (_overPicture || _lift != 0) _claim(MediaQuery.sizeOf(context).height);
     final ruler = Semantics(
       slider: true,
       label: 'Subtitle sync',

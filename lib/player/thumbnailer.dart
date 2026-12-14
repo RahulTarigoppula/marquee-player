@@ -1,17 +1,21 @@
-// Frames for videos that were never played (Windows): ONE hidden libmpv player that opens a
-// file paused, jumps about a tenth of the way in, waits for a decoded frame and has mpv write
-// it as a small JPEG. Software decoding, a 320 px picture (full size, more compressed, on a
-// libmpv build without the `scale` filter: see [SmallFrames]), no audio, no subtitles, two
-// decoder threads: it must never be felt. The queue that feeds it (lib/state/library.dart)
-// runs one file at a time and stops while a film plays. Every failure is silent: the card
+// Frames for videos that were never played (Windows): a hidden libmpv player that opens a file
+// paused about a tenth of the way in, waits for the decoded frame and has mpv write it as a
+// small JPEG; a frame that comes out dark is tried again further in and the brightest is kept.
+// Software decoding, a 640 px picture (full size, more compressed, on a libmpv build without
+// the `scale` filter: see [SmallFrames]), no audio, no subtitles, two decoder threads: it must
+// never be felt. The queue that feeds it (lib/state/library.dart) runs one grabber, two on a
+// machine with cores to spare, and stops while a film plays. Every failure is silent: the card
 // keeps its title card.
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:flutter/scheduler.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../engine/library.dart' show brightestFrame, kGrabFractions, meanLuma, nextGrabFraction;
 import 'engine.dart';
 
 /// What opening the file taught us, beyond the frame.
@@ -40,7 +44,7 @@ class GrabResult {
 }
 
 /// The frame is taken this far into the film (past logos and black leaders)…
-const double kGrabAtFraction = 0.1;
+final double kGrabAtFraction = kGrabFractions.first;
 
 /// …or here when the length is unknown.
 const Duration kGrabAtUnknown = Duration(seconds: 60);
@@ -51,9 +55,24 @@ const Duration kGrabTimeout = Duration(seconds: 12);
 /// libmpv is unloaded again after this long without work.
 const Duration kGrabberIdle = Duration(seconds: 20);
 
+/// A frame may be looked for this long after the file opened or a jump was asked for, and it
+/// is looked for this often: at the pace of the screen, so a frame that is ready in 30 ms is
+/// taken at 32, not at the end of a fixed wait.
+const Duration kGrabLandTimeout = Duration(milliseconds: 4800);
+const Duration kGrabPoll = Duration(milliseconds: 16);
+
+/// A dark frame is only tried again further in while the file has taken less than this so
+/// far, and each further try may take this long to land: together well inside [kGrabTimeout].
+const Duration kGrabRetryWithin = Duration(seconds: 5);
+const Duration kGrabRetryLand = Duration(seconds: 2);
+
 /// The filter that makes the picture small inside mpv: a 4K frame would be a 2 MB JPEG nobody
 /// looks at, and a 4K texture behind a 320 px seek-bar preview.
 const String kSmallFrameFilter = 'lavfi=[scale=320:-2]';
+
+/// The same for a library frame, which is drawn larger than the seek-bar preview: 640 px is
+/// sharp on a card at 2x (a 320 px frame was stretched to twice its size there).
+const String kLibraryFrameFilter = 'lavfi=[scale=640:-2]';
 
 /// Whether this libmpv build can make [kSmallFrameFilter], asked ONCE per run of the app and
 /// shared by the two hidden players (this one and the seek-bar preview).
@@ -68,13 +87,13 @@ abstract final class SmallFrames {
   /// Null until a player with a picture has asked.
   static bool? works;
 
-  /// Puts the filter on [native], which must already be showing a frame of its file. True
+  /// Puts [filter] on [native], which must already be showing a frame of its file. True
   /// when frames are small from the next seek on; false when this build cannot (it is then
   /// never asked again in this run) or the question could not be put just now.
-  static Future<bool> apply(NativePlayer native) async {
+  static Future<bool> apply(NativePlayer native, {String filter = kSmallFrameFilter}) async {
     if (works == false) return false;
     try {
-      await native.command(['vf', 'set', kSmallFrameFilter]);
+      await native.command(['vf', 'set', filter]);
       if (works == true) return true;
       final made = (await native.getProperty('vf')).trim().isNotEmpty;
       if (!made) await native.command(['vf', 'clr', '']);
@@ -94,11 +113,15 @@ class FrameGrabber {
   bool _busy = false;
   bool _disposed = false;
 
-  /// This player's frames come out small ([kSmallFrameFilter] is on it).
+  /// This player's frames come out small ([kLibraryFrameFilter] is on it).
   bool _small = false;
 
+  /// The file being opened was told where to start (see [_ensure]).
+  bool _startAsked = false;
+
   /// Options for speed over fidelity. Each is set on its own and may be refused by a libmpv
-  /// build that does not know it: the default then stays.
+  /// build that does not know it: the default then stays. The loop filter stays ON: it is one
+  /// frame per file, and without it the frame shows the codec's blocks.
   static const _options = <String, String>{
     'pause': 'yes',
     'mute': 'yes',
@@ -113,7 +136,6 @@ class FrameGrabber {
     'demuxer-readahead-secs': '0',
     'vd-lavc-threads': '2',
     'vd-lavc-fast': 'yes',
-    'vd-lavc-skiploopfilter': 'all',
     'screenshot-tag-colorspace': 'no',
   };
 
@@ -136,8 +158,8 @@ class FrameGrabber {
     _controller = VideoController(
       player,
       configuration: const VideoControllerConfiguration(
-        width: 320,
-        height: 180,
+        width: 640,
+        height: 360,
         hwdec: 'no',
         enableHardwareAcceleration: false,
       ),
@@ -151,9 +173,21 @@ class FrameGrabber {
     final small = SmallFrames.works;
     _small = small == true;
     if (native is NativePlayer) {
+      // Every file OPENS a tenth of the way in, on a keyframe (`hr-seek=no`): one frame is
+      // decoded per file, not the one at 0:00 and then another after a jump. The option is
+      // set as each file loads, not once: media_kit clears `start` whenever a file unloads.
+      final start = '${(kGrabAtFraction * 100).round()}%';
+      native.onLoadHooks.add(() async {
+        try {
+          await native.setProperty('start', start);
+          _startAsked = true;
+        } on Object {
+          // The player is going away: [_grab] jumps by hand, or gives up.
+        }
+      });
       final options = {
         ..._options,
-        if (_small) 'vf': kSmallFrameFilter,
+        if (_small) 'vf': kLibraryFrameFilter,
         'screenshot-jpeg-quality': small == false ? _fullQuality : _smallQuality,
       };
       for (final MapEntry(:key, :value) in options.entries) {
@@ -206,6 +240,7 @@ class FrameGrabber {
     const failed = GrabResult(GrabOutcome.failed);
     final native = player.platform;
     if (native is! NativePlayer) return aborted;
+    final spent = Stopwatch()..start();
 
     // Listen BEFORE opening: the length is announced once, as the file loads.
     // No length in time (or not a media file at all) is null: the checks below decide.
@@ -213,30 +248,26 @@ class FrameGrabber {
         .firstWhere((d) => d > Duration.zero)
         .timeout(const Duration(seconds: 6))
         .then<Duration?>((d) => d, onError: (Object _) => null);
+    _startAsked = false;
     await player.open(Media(source), play: false);
     final duration = await loaded;
     if (!_current(player)) return aborted;
 
-    final at = duration == null ? kGrabAtUnknown : duration * kGrabAtFraction;
-    Future<void> land() => native.command([
+    Future<void> seek(Duration at) => native.command([
       'seek',
       (at.inMilliseconds / 1000).toStringAsFixed(3),
       'absolute+keyframes',
     ]);
-    if (at > const Duration(milliseconds: 500)) await land();
+    // A file of unknown length cannot open "a tenth of the way in": it opened at 0:00, and
+    // jumps a fixed way in instead. So does one whose start could not be asked for.
+    final at = duration == null ? kGrabAtUnknown : duration * kGrabAtFraction;
+    final jumped = (duration == null || !_startAsked) && at > const Duration(milliseconds: 500);
+    if (jumped) await seek(at);
 
     // A paused player still decodes and shows the frame it landed on; wait for that.
-    int? width, height;
-    var ready = false;
-    for (var i = 0; i < 60 && !ready; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 80));
-      if (!_current(player)) return aborted;
-      width = int.tryParse(await native.getProperty('video-params/w'));
-      height = int.tryParse(await native.getProperty('video-params/h'));
-      final seeking = await native.getProperty('seeking');
-      ready = (width ?? 0) > 0 && (height ?? 0) > 0 && seeking != 'yes';
-    }
-    if (!ready) {
+    final size = await _landed(native, player, jumped: jumped);
+    if (!_current(player)) return aborted;
+    if (size == null) {
       await _unload(player);
       return failed; // audio only, a damaged file, or a codec this build cannot decode
     }
@@ -245,16 +276,13 @@ class FrameGrabber {
     // asking for the small-picture filter gets a true answer. Once per run, normally: every
     // later player is created with what was learned here.
     if (!_small && SmallFrames.works != false) {
-      _small = await SmallFrames.apply(native);
+      _small = await SmallFrames.apply(native, filter: kLibraryFrameFilter);
       if (!_current(player)) return aborted;
       if (_small) {
         // The frame on screen was made before the filter: land on it again, through it.
-        await land();
-        for (var i = 0; i < 60; i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 80));
-          if (!_current(player)) return aborted;
-          if (await native.getProperty('seeking') != 'yes') break;
-        }
+        await seek(at);
+        await _landed(native, player, jumped: true);
+        if (!_current(player)) return aborted;
       } else if (SmallFrames.works == false) {
         try {
           await native.setProperty('screenshot-jpeg-quality', _fullQuality);
@@ -266,12 +294,47 @@ class FrameGrabber {
 
     final part = File(partPath);
     try {
-      if (await part.exists()) await part.delete();
-      await native.command(['screenshot-to-file', partPath, 'video']);
-      if (!_current(player)) return aborted;
-      if (!await part.exists() || await part.length() == 0) {
-        await _unload(player);
-        return failed;
+      // The frame a tenth of the way in, and when that one is dark (a fade, a night scene, a
+      // studio card) the ones further in: the brightest is kept. Most films stop at the first.
+      final shots = <Uint8List>[];
+      final lumas = <double>[];
+      while (true) {
+        if (await part.exists()) await part.delete();
+        await native.command(['screenshot-to-file', partPath, 'video']);
+        if (!_current(player)) return aborted;
+        if (!await part.exists() || await part.length() == 0) {
+          if (shots.isEmpty) {
+            await _unload(player);
+            return failed;
+          }
+          break; // an earlier frame was written: keep the best of those
+        }
+        // Only a small frame is worth a second look: a full-size one (no `scale` in this
+        // build) would be megabytes read back and decoded per file.
+        final luma = _small && duration != null ? await _brightness(part) : null;
+        if (!_current(player)) return aborted;
+        if (luma == null || duration == null) {
+          // Could not be measured (or is not to be): the frame just written is the frame.
+          shots.clear();
+          lumas.clear();
+          break;
+        }
+        shots.add(luma.bytes);
+        lumas.add(luma.mean);
+        final further = nextGrabFraction(lumas);
+        // A file that was slow to give its first frame keeps it, dark or not: looking further
+        // must never run this file out of time ([kGrabTimeout] would count it as broken).
+        if (further == null || spent.elapsed > kGrabRetryWithin) break;
+        await seek(duration * further);
+        final landed = await _landed(native, player, jumped: true, limit: kGrabRetryLand);
+        if (!_current(player)) return aborted;
+        if (landed == null) break;
+      }
+      // The file on disk is the last frame taken (or none, when the last try wrote nothing):
+      // put the brightest there when it is another.
+      final best = brightestFrame(lumas);
+      if (best >= 0 && (best != lumas.length - 1 || !await part.exists())) {
+        await part.writeAsBytes(shots[best], flush: true);
       }
       await part.rename(target);
     } on FileSystemException {
@@ -281,8 +344,58 @@ class FrameGrabber {
     await _unload(player);
     return GrabResult(
       GrabOutcome.done,
-      FrameProbe(durationMs: duration?.inMilliseconds, width: width, height: height),
+      FrameProbe(durationMs: duration?.inMilliseconds, width: size.width, height: size.height),
     );
+  }
+
+  /// Waits for the frame the player is landing on (the file's first, or a jump's): looks at
+  /// once and then every [kGrabPoll], for [limit] at most. The picture's own size
+  /// when a frame is showing; null when none came or the player went away.
+  ///
+  /// After a jump ([jumped]) the first look comes one [kGrabPoll] later: mpv takes a jump up
+  /// on its next turn, and until then the frame from before it still reads as "showing".
+  Future<({int width, int height})?> _landed(
+    NativePlayer native,
+    Player player, {
+    bool jumped = false,
+    Duration limit = kGrabLandTimeout,
+  }) async {
+    final tries = limit.inMilliseconds ~/ kGrabPoll.inMilliseconds;
+    if (jumped) await Future<void>.delayed(kGrabPoll);
+    for (var i = 0; i < tries; i++) {
+      if (!_current(player)) return null;
+      final width = int.tryParse(await native.getProperty('video-params/w')) ?? 0;
+      final height = int.tryParse(await native.getProperty('video-params/h')) ?? 0;
+      if (width > 0 && height > 0 && await native.getProperty('seeking') != 'yes') {
+        return (width: width, height: height);
+      }
+      await Future<void>.delayed(kGrabPoll);
+    }
+    return null;
+  }
+
+  /// The JPEG at [file] and how bright it is on average (0 to 255), read 32 px wide: enough
+  /// to tell a picture from a black frame, and a fraction of a millisecond to decode. Null
+  /// when it cannot be read as a picture.
+  static Future<({Uint8List bytes, double mean})?> _brightness(File file) async {
+    try {
+      final bytes = await file.readAsBytes();
+      final codec = await ui.instantiateImageCodec(bytes, targetWidth: 32);
+      try {
+        final image = (await codec.getNextFrame()).image;
+        try {
+          final rgba = await image.toByteData();
+          if (rgba == null) return null;
+          return (bytes: bytes, mean: meanLuma(rgba.buffer.asUint8List()));
+        } finally {
+          image.dispose();
+        }
+      } finally {
+        codec.dispose();
+      }
+    } on Object {
+      return null;
+    }
   }
 
   /// Lets go of the file (its handle would otherwise block a rename or delete in Explorer).

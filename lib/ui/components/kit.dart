@@ -260,7 +260,7 @@ class SegmentedChoice<T> extends StatelessWidget {
               color: on ? p.bgElevated : (st.hovered ? p.ink.withValues(alpha: 0.06) : null),
               borderRadius: BorderRadius.circular(Tokens.radiusSm + 2),
               border: on ? Border.all(color: p.borderStrong) : null,
-              boxShadow: on && !h.matinee ? Tokens.shadow1 : null,
+              boxShadow: on ? h.shadow1 : null,
             ),
             child: ExcludeSemantics(
               child: Row(

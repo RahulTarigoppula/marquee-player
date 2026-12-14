@@ -1,11 +1,14 @@
 // The device library's rules: what a scanned video is, how videos group into folders, the four
-// sort orders, the search match, a folder's neighbours (next / previous episode), what counts as
-// "new", and the start-up cache. Pure Dart: the scanners (lib/platform/library_scan.dart) make
-// the items, the Lobby draws them.
+// sort orders, the search match, the "show" filters (not watched yet, started, new), a folder's
+// neighbours (next / previous episode) and the next one not watched, hidden folders, what
+// counts as "new", the start-up cache, and how frames are chosen and queued. Pure Dart: the
+// scanners (lib/platform/library_scan.dart) make the items, the Lobby draws them.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
 import 'filename.dart';
+import 'models/media.dart';
 import 'models/settings.dart';
 import 'models/subtitles.dart';
 import 'playback.dart';
@@ -210,6 +213,17 @@ class _ItemKeys {
   final NaturalKey name;
   String? _hay;
   String? _squashed;
+  String? _history;
+  String? _thumb;
+
+  /// The item's [historyKey]: asked for every video of a folder each time the history moves.
+  String get history => _history ??= historyKey(_item.locator);
+
+  /// The item's [thumbKey]: asked by every card and every folder picture.
+  String get thumb => _thumb ??= urlResumeKey(
+    '$_thumbGeneration|${_item.locator}|${_item.sizeBytes}|'
+    '${_item.modifiedAt.millisecondsSinceEpoch}',
+  ).value;
 
   /// The file and folder name as the search reads them (see [searchFold]).
   String get hay => _hay ??= searchFold('${_item.name} ${_item.folderName}');
@@ -268,6 +282,14 @@ class LibraryFolder {
 
   /// The most recently changed video: its frame is the folder's picture.
   final LibraryItem newest;
+
+  /// How many of its videos are watched (0 when the history was not asked: see
+  /// [groupFolders]).
+  final int watched;
+
+  /// Its first videos in natural order, [kFolderPictures] at most: what the folder's picture
+  /// is made of.
+  final List<LibraryItem> first;
   const LibraryFolder({
     required this.path,
     required this.name,
@@ -275,16 +297,39 @@ class LibraryFolder {
     required this.totalBytes,
     required this.totalDurationMs,
     required this.newest,
+    this.watched = 0,
+    this.first = const [],
   });
 
   DateTime get newestAt => newest.modifiedAt;
 }
 
+/// A folder's picture is made of this many frames (two by two).
+const int kFolderPictures = 4;
+
+/// The first [count] of [videos] in natural order, without sorting them all: a folder of a
+/// thousand clips is read once.
+List<LibraryItem> _firstByName(List<LibraryItem> videos, int count) {
+  final first = <LibraryItem>[];
+  for (final v in videos) {
+    var at = first.length;
+    while (at > 0 && _byName(v, first[at - 1]) < 0) {
+      at--;
+    }
+    if (at >= count) continue;
+    first.insert(at, v);
+    if (first.length > count) first.removeLast();
+  }
+  return first;
+}
+
 /// Groups [items] by folder and orders the folders by [sort] (name: natural order; newest: the
-/// latest video; largest: total size; longest: total length).
+/// latest video; largest: total size; longest: total length). With a [history] (the played
+/// films by [historyKey]) each folder also says how many of its videos are watched.
 List<LibraryFolder> groupFolders(
   Iterable<LibraryItem> items, {
   LibrarySort sort = LibrarySort.name,
+  Map<String, LobbyCard>? history,
 }) {
   final groups = <String, List<LibraryItem>>{};
   for (final i in items) {
@@ -305,6 +350,8 @@ List<LibraryFolder> groupFolders(
               ? b
               : a,
         ),
+        watched: history == null || history.isEmpty ? 0 : watchedCount(videos, history),
+        first: _firstByName(videos, kFolderPictures),
       ),
   ];
   // Each folder's name is cut up once, not once per comparison.
@@ -348,6 +395,246 @@ List<LibraryItem> inFolder(Iterable<LibraryItem> items, String folderPath) => [
     first: folder.first.locator,
   );
 }
+
+/// Every folder's videos in natural order, by folder path: asked once per scan by whatever
+/// walks folders (the next episode on Home, a folder's picture), instead of a pass over the
+/// whole library per folder.
+Map<String, List<LibraryItem>> videosByFolder(Iterable<LibraryItem> items) {
+  final groups = <String, List<LibraryItem>>{};
+  for (final i in items) {
+    (groups[i.folderPath] ??= []).add(i);
+  }
+  for (final videos in groups.values) {
+    videos.sort(_byName);
+  }
+  return groups;
+}
+
+// ───────────────────────────── watched, started, new ─────────────────────────────
+
+/// How the play history names a file: Windows paths compare without case; a content:// URI
+/// (or any other address) is exact.
+String historyKey(String locator) => locator.contains('://') ? locator : locator.toLowerCase();
+
+/// What the history knows about [item], if it was ever played or marked.
+LobbyCard? _known(LibraryItem item, Map<String, LobbyCard> history) =>
+    history.isEmpty ? null : history[_keysOf(item).history];
+
+/// Which videos the Library shows.
+enum LibraryFilter {
+  all('Everything', ''),
+
+  /// Not finished: never opened, or stopped part-way.
+  unwatched('Not watched yet', 'not watched yet'),
+
+  /// Stopped part-way (what "Resume" would pick up).
+  started('Started', 'started'),
+
+  /// Arrived this week and never played (the NEW mark).
+  fresh('New', 'new');
+
+  const LibraryFilter(this.label, this.said);
+
+  /// The menu line.
+  final String label;
+
+  /// The same, as it reads after a count (`8 of 14 · not watched yet`).
+  final String said;
+}
+
+/// Whether [filter] shows [item]. [history] is the played films by [historyKey].
+bool matchesFilter(
+  LibraryItem item,
+  LibraryFilter filter,
+  Map<String, LobbyCard> history, {
+  required DateTime now,
+}) {
+  if (filter == LibraryFilter.all) return true;
+  final card = _known(item, history);
+  return switch (filter) {
+    LibraryFilter.all => true,
+    LibraryFilter.unwatched => !(card?.finished ?? false),
+    LibraryFilter.started => card?.inProgress ?? false,
+    LibraryFilter.fresh => isNewItem(item, now: now, played: card != null),
+  };
+}
+
+/// The videos of [items] that [filter] shows, in the order they came (a new list).
+List<LibraryItem> filterLibrary(
+  Iterable<LibraryItem> items,
+  LibraryFilter filter,
+  Map<String, LobbyCard> history, {
+  required DateTime now,
+}) => filter == LibraryFilter.all
+    ? [...items]
+    : [
+        for (final i in items)
+          if (matchesFilter(i, filter, history, now: now)) i,
+      ];
+
+/// How many of [items] are watched.
+int watchedCount(Iterable<LibraryItem> items, Map<String, LobbyCard> history) {
+  if (history.isEmpty) return 0;
+  var n = 0;
+  for (final i in items) {
+    if (_known(i, history)?.finished ?? false) n++;
+  }
+  return n;
+}
+
+String _videos(int n) => n == 1 ? '1 video' : '$n videos';
+
+/// The count line of the Library's toolbar: `14 videos`, or `8 of 14 · not watched yet` while
+/// a filter narrows the [of] videos in view down to [shown].
+String libraryCountText({required int shown, required int of, required LibraryFilter filter}) =>
+    filter == LibraryFilter.all ? _videos(of) : '$shown of $of · ${filter.said}';
+
+/// A folder's count line: `6 videos`, `6 videos · 3 watched`.
+String folderCountText(int count, int watched) =>
+    watched <= 0 ? _videos(count) : '${_videos(count)} · $watched watched';
+
+/// [items] without the videos of the folders the viewer put away. Only the Library's lists
+/// use this: a hidden folder's videos still play, and still know their neighbours.
+List<LibraryItem> withoutHiddenFolders(Iterable<LibraryItem> items, Set<String> hidden) =>
+    hidden.isEmpty
+    ? [...items]
+    : [
+        for (final i in items)
+          if (!hidden.contains(i.folderPath)) i,
+      ];
+
+// ───────────────────────────── the next one not watched ─────────────────────────────
+
+/// In one folder's videos, already in natural order: the first after [locator] that is not
+/// watched. Null when [locator] is not among them, is the last, or everything after it is
+/// watched.
+LibraryItem? nextUnwatchedIn(
+  List<LibraryItem> folder,
+  Map<String, LobbyCard> history,
+  String locator,
+) {
+  final key = historyKey(locator);
+  final at = folder.indexWhere((i) => _keysOf(i).history == key);
+  if (at < 0) return null;
+  for (var i = at + 1; i < folder.length; i++) {
+    if (!(_known(folder[i], history)?.finished ?? false)) return folder[i];
+  }
+  return null;
+}
+
+/// The video to offer once [locator] is finished: the next one in its folder (natural order)
+/// that is not watched. Null when the file is not in the library, when it is the folder's last
+/// and when every later one is watched.
+LibraryItem? nextUnwatched(
+  List<LibraryItem> items,
+  Map<String, LobbyCard> history,
+  String locator,
+) {
+  final key = historyKey(locator);
+  final current = items.where((i) => _keysOf(i).history == key).firstOrNull;
+  if (current == null) return null;
+  final folder = inFolder(items, current.folderPath)..sort(_byName);
+  return nextUnwatchedIn(folder, history, locator);
+}
+
+/// A folder's first video that is not watched ("Play from the first not watched"); null when
+/// the folder is empty or all watched.
+LibraryItem? firstUnwatched(
+  List<LibraryItem> items,
+  Map<String, LobbyCard> history,
+  String folderPath,
+) {
+  final folder = inFolder(items, folderPath)..sort(_byName);
+  return folder.where((i) => !(_known(i, history)?.finished ?? false)).firstOrNull;
+}
+
+/// "You finished this, here is the next one."
+class NextUp {
+  /// The film that was finished.
+  final LobbyCard finished;
+
+  /// The next video of its folder that is not watched.
+  final LibraryItem next;
+
+  /// What the history knows about [next]: set when it was stopped part-way (it then resumes).
+  final LobbyCard? known;
+  const NextUp({required this.finished, required this.next, this.known});
+}
+
+/// What Home offers to watch next.
+class HomeNext {
+  /// For the film played last, when it is finished and its folder has more: Home's main
+  /// picture shows this instead of "Play again".
+  final NextUp? hero;
+
+  /// The same for other folders, most recently finished first ([kHomeNextLimit] at most).
+  final List<NextUp> others;
+  const HomeNext({this.hero, this.others = const []});
+
+  static const none = HomeNext();
+}
+
+/// Home lists at most this many "next" videos beside the main one.
+const int kHomeNextLimit = 6;
+
+/// What to offer next on Home. [played] is the history newest first (the Home rail), [items]
+/// the device library, [history] every played film by [historyKey].
+///
+/// Each folder speaks once, through the film of it that was played last: when that one is
+/// finished, the folder's next video that is not watched is offered. A folder whose last film
+/// was stopped part-way offers nothing here (Home already says "Resume" for it), and so does a
+/// film that is not in the library. Among [HomeNext.others] a next video that is itself part-way
+/// through is left out too: it has its own card already.
+HomeNext homeNextUp(
+  List<LobbyCard> played,
+  List<LibraryItem> items,
+  Map<String, LobbyCard> history, {
+  int limit = kHomeNextLimit,
+}) {
+  if (played.isEmpty || items.isEmpty || !played.any((c) => c.finished)) return HomeNext.none;
+  final byKey = {for (final i in items) _keysOf(i).history: i};
+  final groups = <String, List<LibraryItem>>{};
+  for (final i in items) {
+    (groups[i.folderPath] ??= []).add(i);
+  }
+  // Sorted only when a folder is actually asked about: most never are.
+  final sorted = <String>{};
+  List<LibraryItem> folderOf(String path) {
+    final videos = groups[path]!;
+    if (sorted.add(path)) videos.sort(_byName);
+    return videos;
+  }
+
+  NextUp? hero;
+  final others = <NextUp>[];
+  final spoken = <String>{};
+  for (var n = 0; n < played.length; n++) {
+    if (n > 0 && others.length >= limit) break;
+    final card = played[n];
+    final item = byKey[historyKey(card.locator)];
+    if (item == null || !spoken.add(item.folderPath) || !card.finished) continue;
+    final next = nextUnwatchedIn(folderOf(item.folderPath), history, card.locator);
+    if (next == null) continue;
+    final known = _known(next, history);
+    final up = NextUp(finished: card, next: next, known: known);
+    if (n == 0) {
+      hero = up;
+    } else if (!(known?.inProgress ?? false)) {
+      others.add(up);
+    }
+  }
+  return HomeNext(hero: hero, others: others);
+}
+
+/// Whether the app opens on the Library instead of Home: only on a device whose library is
+/// the system's own video collection (a phone), only when no tab was ever chosen, and only
+/// while nothing has been played, so Home would be an empty room. Anyone who already has a
+/// Home keeps it.
+bool startsOnLibrary({
+  required bool viewStored,
+  required bool deviceVideos,
+  required bool playedBefore,
+}) => !viewStored && deviceVideos && !playedBefore;
 
 // ───────────────────────────── search ─────────────────────────────
 
@@ -520,12 +807,85 @@ String _readTitle(String name) {
   return year != null ? '${parsed.title} ($year)' : parsed.title;
 }
 
+/// The generation of device-library frames, part of every [thumbKey]. `v2` frames are 640 px
+/// wide and chosen past black leaders; the frames before them (320 px, [legacyThumbKey]) are
+/// shown until their video's card has been on screen long enough to make the new one.
+const String _thumbGeneration = 'v2';
+
 /// The cache key of an item's thumbnail: stable for the same file, different once the file is
 /// replaced (its size or change time moves), so a stale frame is never shown and a file that
 /// could not be read is tried again when it changes (or after [kThumbFailFor]).
-String thumbKey(LibraryItem item) => urlResumeKey(
+String thumbKey(LibraryItem item) => _keysOf(item).thumb;
+
+/// The key the same file's frame had before 2.3. Only ever read: to show the old frame while
+/// the new one is made, and to delete it afterwards.
+String legacyThumbKey(LibraryItem item) => urlResumeKey(
   '${item.locator}|${item.sizeBytes}|${item.modifiedAt.millisecondsSinceEpoch}',
 ).value;
+
+// ───────────────────────────── which frame to keep ─────────────────────────────
+
+/// Where in a film a frame is tried, in order: a tenth of the way in (past logos and
+/// leaders), then further in when that frame turned out dark.
+const List<double> kGrabFractions = [0.10, 0.25, 0.40];
+
+/// A frame whose mean brightness (0 to 255) is under this is a fade, a night sky or a studio
+/// card: not a picture anyone recognises a film by.
+const double kDarkFrameLuma = 24;
+
+/// The mean brightness, 0 to 255, of a picture given as RGBA bytes (Rec. 709 weights). 0 for
+/// no pixels at all.
+double meanLuma(List<int> rgba) {
+  final pixels = rgba.length ~/ 4;
+  if (pixels == 0) return 0;
+  var sum = 0.0;
+  for (var i = 0; i + 3 < rgba.length; i += 4) {
+    sum += 0.2126 * rgba[i] + 0.7152 * rgba[i + 1] + 0.0722 * rgba[i + 2];
+  }
+  return sum / pixels;
+}
+
+/// Where to try next, as a fraction of the film, given the brightness of the frames taken so
+/// far (in [kGrabFractions] order). Null when the search is over: the last frame is bright
+/// enough, or every place has been tried.
+double? nextGrabFraction(List<double> lumas) {
+  if (lumas.length >= kGrabFractions.length) return null;
+  if (lumas.isNotEmpty && lumas.last >= kDarkFrameLuma) return null;
+  return kGrabFractions[lumas.length];
+}
+
+/// Which of the frames taken to keep: the brightest, the earliest of equals. -1 for none.
+int brightestFrame(List<double> lumas) {
+  var best = -1;
+  for (var i = 0; i < lumas.length; i++) {
+    if (best < 0 || lumas[i] > lumas[best]) best = i;
+  }
+  return best;
+}
+
+// ───────────────────────────── a folder's picture ─────────────────────────────
+
+/// What a folder's picture is made of right now: [frames] are its first videos (natural
+/// order) that have a frame to draw, [kFolderPictures] at most; [wanted] are the videos to ask
+/// frames for so that there are four (none once there are, or once every video was tried).
+({List<LibraryItem> frames, List<LibraryItem> wanted}) folderPictures(
+  List<LibraryItem> folder, {
+  required bool Function(LibraryItem item) hasFrame,
+  required bool Function(LibraryItem item) mayAsk,
+  int count = kFolderPictures,
+}) {
+  final frames = <LibraryItem>[];
+  final wanted = <LibraryItem>[];
+  for (final item in folder) {
+    if (frames.length + wanted.length >= count) break;
+    if (hasFrame(item)) {
+      frames.add(item);
+    } else if (mayAsk(item)) {
+      wanted.add(item);
+    }
+  }
+  return (frames: frames, wanted: wanted);
+}
 
 // ───────────────────────────── videos that gave no frame ─────────────────────────────
 
@@ -579,6 +939,118 @@ class ThumbBreaker {
     final real = _held.toList();
     _held.clear();
     return real;
+  }
+}
+
+// ───────────────────────────── the frame queue ─────────────────────────────
+
+/// How many frames are made at the same time. Android asks the system, which answers from its
+/// own cache on its own threads: four. Windows decodes each one itself with a hidden player:
+/// one, or two where there are cores to spare (each with its own player).
+int thumbsAtOnce({required bool android, required int processors}) =>
+    android ? 4 : (processors >= 8 ? 2 : 1);
+
+/// A sanity bound on waiting requests (cards cancel theirs as they scroll away, so the queue
+/// is normally just what is on screen); beyond it the oldest are dropped.
+const int kThumbBacklog = 400;
+
+/// The frame queue's order and pace, with nothing of the platform in it: what is asked for
+/// last is made first (it is what is on screen now), frames that only replace an older frame
+/// wait until nothing is missing one, and never more than [atOnce] are in hand.
+///
+/// [T] is whatever the maker needs (a library item). [make] never has to catch: an error is
+/// the card keeping its title card.
+class ThumbRunner<T> {
+  ThumbRunner({
+    required this.make,
+    required this.atOnce,
+    this.gap = Duration.zero,
+    this.backlog = kThumbBacklog,
+  });
+
+  /// Makes one frame. May take as long as it needs; the lane is busy until it returns.
+  final Future<void> Function(String key, T item) make;
+
+  /// How many may be in hand right now; 0 holds everything (a film is playing, the app is out
+  /// of sight). Asked again at every [kick].
+  final int Function() atOnce;
+
+  /// A lane rests this long after each frame, to leave the UI a moment.
+  final Duration gap;
+  final int backlog;
+
+  /// Waiting requests by key, oldest first (a Dart map keeps insertion order).
+  final _first = <String, T>{};
+
+  /// The same, for frames that replace one already showing.
+  final _again = <String, T>{};
+  final _inHand = <String>{};
+  int _resting = 0;
+
+  /// Frames being made right now.
+  int get running => _inHand.length;
+
+  /// Requests not started yet.
+  int get waiting => _first.length + _again.length;
+
+  bool get idle => _inHand.isEmpty && _resting == 0 && waiting == 0;
+
+  bool holds(String key) =>
+      _inHand.contains(key) || _first.containsKey(key) || _again.containsKey(key);
+
+  /// Asks for [key]'s frame. [again] marks one that only replaces an older frame. Asking twice
+  /// moves the request to the front; false when the frame is already being made.
+  bool request(String key, T item, {bool again = false}) {
+    if (_inHand.contains(key)) return false;
+    _first.remove(key);
+    _again.remove(key);
+    final queue = again ? _again : _first;
+    queue[key] = item;
+    if (waiting > backlog) {
+      final oldest = _again.isNotEmpty ? _again : _first;
+      oldest.remove(oldest.keys.first);
+    }
+    kick();
+    return true;
+  }
+
+  /// The card that asked has gone: its frame can wait until it is back.
+  void cancel(String key) {
+    _first.remove(key);
+    _again.remove(key);
+  }
+
+  /// Forgets everything that has not started.
+  void clear() {
+    _first.clear();
+    _again.clear();
+  }
+
+  /// Starts as many waiting frames as [atOnce] allows. Called by every request and whenever
+  /// the answer of [atOnce] may have grown.
+  void kick() {
+    while (waiting > 0 && _inHand.length + _resting < atOnce()) {
+      final queue = _first.isNotEmpty ? _first : _again;
+      final key = queue.keys.last;
+      final item = queue.remove(key) as T;
+      _inHand.add(key);
+      unawaited(_run(key, item));
+    }
+  }
+
+  Future<void> _run(String key, T item) async {
+    try {
+      await make(key, item);
+    } on Object {
+      // Silent by design: the card keeps its title card.
+    }
+    _inHand.remove(key);
+    if (gap > Duration.zero) {
+      _resting++;
+      await Future<void>.delayed(gap);
+      _resting--;
+    }
+    kick();
   }
 }
 

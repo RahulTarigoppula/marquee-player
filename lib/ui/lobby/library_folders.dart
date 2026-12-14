@@ -29,11 +29,8 @@ class LibraryFoldersCard extends ConsumerWidget {
         Tokens.space5,
         Tokens.space4,
       ),
-      decoration: BoxDecoration(
-        color: p.surface.withValues(alpha: h.matinee ? 0.75 : 0.6),
-        borderRadius: BorderRadius.circular(Tokens.radiusLg),
-        border: Border.all(color: p.border),
-      ),
+      // The house's card: by day it lifts off the wall by lightness and a soft shade.
+      decoration: h.cardDecoration(),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
@@ -94,7 +91,7 @@ class _DeviceAccess extends ConsumerWidget {
     void ask() => unawaited(ref.read(deviceLibraryProvider.notifier).requestAccess());
     // Refused once, Android stops showing its dialog: the way back is the app's own page in
     // the phone's settings.
-    final refused = library.access == VideoAccess.denied && library.asked;
+    final refused = library.access == VideoAccess.denied && !library.canAsk;
     final count = library.items.length;
     final (String text, bool ok, String? action) = switch (library.access) {
       VideoAccess.granted => (

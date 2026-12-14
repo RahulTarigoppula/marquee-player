@@ -1,11 +1,13 @@
-// Screenshots of the Lobby's Library tab (the device library): folders, a folder opened, all
-// videos, search, the menus, and every "nothing here yet" state on both platforms. Tagged
+// Screenshots of the Lobby's Library tab (the device library): folders (their pictures made of
+// four frames, or a stack of fewer), a folder opened, all videos, search, "Sort and show" and
+// its filters, the menus, large text, and every "nothing here yet" state on both platforms. Tagged
 // `screenshot` like screenshots_test.dart; the data is fake and no platform channel is touched.
 // A layout that overflows fails here, so the narrow sizes double as overflow checks.
 @Tags(['screenshot'])
 library;
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:marquee/engine/models/settings.dart';
 import 'package:marquee/state/library.dart';
@@ -13,6 +15,7 @@ import 'package:marquee/ui/lobby/library_folders.dart';
 import 'package:marquee/ui/lobby/lobby_screen.dart';
 
 import 'harness.dart';
+import 'library_fakes.dart';
 
 /// The smallest phone the layouts promise to fit, and the same phone on its side.
 const kSmallPhone = Size(360, 740);
@@ -30,6 +33,8 @@ Future<void> _library(
   bool matinee = false,
   Settings settings = const Settings(),
   VideoAccess access = VideoAccess.granted,
+  double? textScale,
+  List<Override> extra = const [],
   Future<void> Function(WidgetTester t)? act,
 }) async {
   final items = sampleDeviceLibrary(android: android);
@@ -38,7 +43,7 @@ Future<void> _library(
   await shoot(
     t,
     name,
-    const LobbyScreen(),
+    textScale == null ? const LobbyScreen() : ScaledLobby(textScale),
     size: size,
     at: matinee ? kDay : null,
     matinee: matinee,
@@ -56,6 +61,7 @@ Future<void> _library(
       ),
       libraryFolders: android ? const [] : _windowsFolders,
       lobbyView: LobbyView(tab: LobbyTab.library, allVideos: allVideos),
+      extra: extra,
     ),
     // Two more frames than the Home tab needs: the tab, then the library, then its frames.
     act: (t) async {
@@ -111,6 +117,14 @@ Future<void> _search(WidgetTester t, String text) async {
   await _settle(t);
 }
 
+/// "Sort and show", then one of its lines.
+Future<void> _show(WidgetTester t, String line) async {
+  await t.tap(find.byKey(const ValueKey('library-sort')));
+  await _settle(t);
+  await t.tap(find.text(line));
+  await _settle(t);
+}
+
 String _locator(String nameStart, {bool android = false}) =>
     sampleDeviceLibrary(android: android).firstWhere((i) => i.name.startsWith(nameStart)).locator;
 
@@ -135,6 +149,17 @@ void main() {
       'library_folders_matinee_desktop',
       matinee: true,
       settings: const Settings(lobbyTheme: LobbyTheme.matinee, librarySort: LibrarySort.newest),
+    );
+  });
+
+  testWidgets('library, folders by day, phone', (t) async {
+    await _library(
+      t,
+      'library_folders_matinee_phone',
+      android: true,
+      size: kPhone,
+      matinee: true,
+      settings: const Settings(lobbyTheme: LobbyTheme.matinee),
     );
   });
 
@@ -334,7 +359,143 @@ void main() {
     );
   });
 
+  // ── sort and show ──
+
+  testWidgets('library, sort and show with a filter chosen, phone', (t) async {
+    await _library(
+      t,
+      'library_sort_show_menu_phone',
+      android: true,
+      size: kPhone,
+      allVideos: true,
+      act: (t) async {
+        await _show(t, 'Not watched yet');
+        await t.tap(find.byKey(const ValueKey('library-sort')));
+        await _settle(t);
+      },
+    );
+  });
+
+  testWidgets('library, not watched yet, phone', (t) async {
+    await _library(
+      t,
+      'library_filter_unwatched_phone',
+      android: true,
+      size: kPhone,
+      allVideos: true,
+      act: (t) => _show(t, 'Not watched yet'),
+    );
+  });
+
+  testWidgets('library, started, desktop', (t) async {
+    await _library(
+      t,
+      'library_filter_started_desktop',
+      allVideos: true,
+      act: (t) => _show(t, 'Started'),
+    );
+  });
+
+  testWidgets('library, folders with something new, desktop', (t) async {
+    await _library(t, 'library_filter_new_folders_desktop', act: (t) => _show(t, 'New'));
+  });
+
+  testWidgets('library, a filter that leaves nothing, phone', (t) async {
+    await _library(
+      t,
+      'library_filter_none_phone',
+      android: true,
+      size: kPhone,
+      act: (t) async {
+        await _openFolder(t, 'DCIM/Camera');
+        await _show(t, 'Started');
+      },
+    );
+  });
+
+  // ── a folder's menu ──
+
+  testWidgets('library, folder menu, desktop', (t) async {
+    await _library(
+      t,
+      'library_folder_menu_desktop',
+      act: (t) async {
+        await t.tap(find.byKey(const ValueKey(r'folder-more-D:\Shows\Severance')));
+        await _settle(t);
+      },
+    );
+  });
+
+  testWidgets('library, folder menu, phone', (t) async {
+    await _library(
+      t,
+      'library_folder_menu_phone',
+      android: true,
+      size: kPhone,
+      act: (t) async {
+        await t.longPress(find.byKey(const ValueKey('folder-Movies/Severance')));
+        await _settle(t);
+      },
+    );
+  });
+
+  // ── large text ──
+
+  for (final (scale, tag) in const [(1.3, '130'), (2.0, '200')]) {
+    testWidgets('library, rows at $tag % text, phone', (t) async {
+      await _library(
+        t,
+        'library_all_videos_text${tag}_phone',
+        android: true,
+        size: kPhone,
+        allVideos: true,
+        textScale: scale,
+      );
+    });
+
+    testWidgets('library, folder rows at $tag % text, phone', (t) async {
+      await _library(
+        t,
+        'library_folders_text${tag}_phone',
+        android: true,
+        size: kPhone,
+        textScale: scale,
+      );
+    });
+
+    testWidgets('library, tiles at $tag % text, desktop', (t) async {
+      await _library(t, 'library_all_videos_text${tag}_desktop', allVideos: true, textScale: scale);
+    });
+
+    testWidgets('library, a folder opened at $tag % text, phone', (t) async {
+      await _library(
+        t,
+        'library_folder_open_text${tag}_phone',
+        android: true,
+        size: kPhone,
+        textScale: scale,
+        act: (t) => _openFolder(t, 'Movies/Severance'),
+      );
+    });
+  }
+
   // ── nothing to list yet ──
+
+  testWidgets('library, every folder hidden, phone', (t) async {
+    await _library(
+      t,
+      'library_all_hidden_phone',
+      android: true,
+      size: kPhone,
+      extra: [
+        hiddenFoldersProvider.overrideWith(
+          () => FakeHiddenFolders(
+            {for (final i in sampleDeviceLibrary(android: true)) i.folderPath}.toList(),
+          ),
+        ),
+      ],
+    );
+  });
 
   testWidgets('library, first run on Windows: suggested folders, desktop', (t) async {
     await _empty(

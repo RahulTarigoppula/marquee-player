@@ -8,12 +8,18 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../api/opensubtitles.dart';
 import '../api/subdl.dart';
+import '../engine/hash.dart';
 import '../engine/models/models.dart';
 import '../engine/playback.dart';
 import '../engine/threading.dart';
 import '../platform/files.dart';
 import '../player/engine.dart';
 import 'providers.dart';
+
+/// The film's own subtitle tracks are listed once libmpv has loaded the file. The film cannot
+/// start before that either, so waiting for it costs nothing; but a file that is slow to load
+/// must not hold the search back for long as well.
+const Duration kEmbeddedWait = Duration(milliseconds: 1500);
 
 class SubtitlePorts {
   final Ref ref;
@@ -39,13 +45,55 @@ class SubtitlePorts {
   ThreadingPorts build(Future<MovieHash> Function() hash) => ThreadingPorts(
     hash: hash,
     findExisting: _findExisting,
-    search: _search,
+    search: (request) => _search(ref, request),
     subdl: settings.subdlEnabled ? _subdl : null,
     download: _download,
   );
 
   /// A request needs the saved key and sign-in; a film opened at launch may get here first.
   Future<void> _keys() => ref.read(accountProvider.notifier).untilKeysRestored();
+
+  /// The searches [file] will make when it opens, made now: while "Up next" counts down, the
+  /// next episode's answers go into the search cache, so its own search (which reads the
+  /// cache first) costs no round trip. Searching is free: nothing is downloaded, no download
+  /// from the allowance is spent. A video that will not search (it has subtitles on this
+  /// device, or the viewer already chose for it) asks nothing. Never an error.
+  static Future<void> prewarm(
+    Ref ref,
+    OpenedFile file,
+    Settings settings, {
+    ParsedName? parsed,
+  }) async {
+    if (file.isRemote) return;
+    try {
+      await ref.read(accountProvider.notifier).untilKeysRestored();
+      if (!ref.read(openSubtitlesProvider).hasKey) return;
+      if (await findSidecar(file, settings.languages) != null) return;
+      MovieHash? hash;
+      try {
+        final read = await chunkReaderFor(file);
+        hash = await movieHashOf(read, file.sizeBytes).timeout(kHashDeadline);
+      } on Object {
+        hash = null; // too small, unreadable or slow: the name alone is searched
+      }
+      final languages = settings.languages;
+      if (hash != null) {
+        final db = ref.read(databaseProvider);
+        if (await db.cachedSubtitle(hash, languages, exists: fileExists) != null) return;
+        if (FilmPrefs.fromJson(await db.filePrefsFor(hash)).subtitle != null) return;
+      }
+      await Future.wait([
+        if (hash != null)
+          _search(ref, hashSearchRequest(hash, parsed: parsed, languages: languages)),
+        _search(
+          ref,
+          nameSearchRequest(parsed: parsed, displayName: file.displayName, languages: languages),
+        ),
+      ]);
+    } on Object {
+      // Offline, no key, a file that has gone: the film searches for itself when it opens.
+    }
+  }
 
   Future<SubtitleTrackRef?> _findExisting(MovieHash? hash) async {
     await onHashKnown(hash);
@@ -80,7 +128,7 @@ class SubtitlePorts {
   /// An embedded subtitle in a wanted language (best language first; a "forced" track only
   /// covers foreign dialogue, so it never counts). Waits for libmpv to list the tracks.
   Future<EmbeddedSubtitle?> _embedded() async {
-    if (!await engine.whenLoaded(timeout: const Duration(seconds: 4))) return null;
+    if (!await engine.whenLoaded(timeout: kEmbeddedWait)) return null;
     final tracks = engine.snapshot.subtitleTracks
         .where((t) => !engine.isExternal(t.id))
         .where((t) => !(t.title ?? '').toLowerCase().contains('forced'))
@@ -92,8 +140,10 @@ class SubtitlePorts {
     return null;
   }
 
-  Future<List<SubtitleCandidate>> _search(SearchRequest req) async {
-    await _keys();
+  /// One search, answered from the 24-hour cache when it was asked before. It needs nothing
+  /// of the open film, so the search made ahead for the next one ([prewarm]) is this too.
+  static Future<List<SubtitleCandidate>> _search(Ref ref, SearchRequest req) async {
+    await ref.read(accountProvider.notifier).untilKeysRestored();
     final os = ref.read(openSubtitlesProvider);
     if (!os.hasKey) throw const ThreadingException(ThreadingFailure.noApiKey);
     final db = ref.read(databaseProvider);

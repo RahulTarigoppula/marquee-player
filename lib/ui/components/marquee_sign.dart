@@ -1,5 +1,6 @@
 // The marquee: title spelled bulb by bulb (60 ms stagger, capped at 24 letters), a crimson
-// 1 px trim, bulbs lit at night with a seeded 0.5 % flicker, painted (off) in Matinee.
+// 1 px trim, bulbs lit at night with a seeded 0.5 % flicker, painted (off) in Matinee. Home
+// hangs it only while nothing has been played: after that the film's own picture leads.
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -89,7 +90,7 @@ class _MarqueeSignState extends State<MarqueeSign> with SingleTickerProviderStat
               color: h.matinee ? p.surface2 : p.bgElevated.withValues(alpha: 0.7),
               border: Border.all(color: p.border),
               borderRadius: BorderRadius.circular(Tokens.radiusSm),
-              boxShadow: h.matinee ? null : Tokens.shadow2,
+              boxShadow: h.shadow2,
             ),
             child: Column(
               mainAxisSize: MainAxisSize.min,

@@ -38,6 +38,22 @@ String _profileHelp(EqPreset preset) => switch (preset) {
   EqPreset.nightMode => 'Softer bass and clearer voices, for watching late.',
 };
 
+/// What each step does for the picture, and when to take the one below it. A phone's screen
+/// is the video's own size, so nothing is scaled there and "sharper" would be a promise the
+/// phone cannot keep.
+String _qualityHelp(PictureQuality quality) => switch (quality) {
+  PictureQuality.fast =>
+    'The least work for your device. Choose it if videos stutter or the device gets hot.',
+  PictureQuality.balanced =>
+    'Smooths the stripes that can show in skies and dark scenes. Right for most devices.',
+  PictureQuality.best =>
+    onAndroid
+        ? 'Also smooths heavily compressed video. '
+              'Step down to Balanced if playback stops being smooth.'
+        : 'Also smooths heavily compressed video and scales the picture more sharply. '
+              'Step down to Balanced if playback stops being smooth.',
+};
+
 class PlaybackSection extends ConsumerWidget {
   const PlaybackSection({super.key});
 
@@ -168,6 +184,18 @@ class PlaybackSection extends ConsumerWidget {
         SettingsGroup(
           title: 'Picture',
           children: [
+            ControlBlock(
+              label: 'Picture quality',
+              help: _qualityHelp(settings.pictureQuality),
+              child: SegmentedChoice<PictureQuality>(
+                key: const ValueKey('picture-quality'),
+                groupLabel: 'Picture quality',
+                value: settings.pictureQuality,
+                expand: true,
+                segments: [for (final q in PictureQuality.values) Segment(q, q.label)],
+                onChanged: (v) => editSettings(ref, (s) => s.copyWith(pictureQuality: v)),
+              ),
+            ),
             ToggleBulb(
               label: 'Hardware decoding',
               hint:
@@ -176,6 +204,16 @@ class PlaybackSection extends ConsumerWidget {
               value: settings.hwdec != 'no',
               onChanged: (v) => editSettings(ref, (s) => s.copyWith(hwdec: v ? 'auto-safe' : 'no')),
             ),
+            // Only a phone's screen changes its rate for an app; a PC's stays as it is set.
+            if (onAndroid)
+              ToggleBulb(
+                label: 'Match the screen to the video',
+                hint:
+                    'Smoother camera pans on 90 and 120 Hz screens. Turn off if the screen '
+                    'flickers when a video starts.',
+                value: settings.matchRefreshRate,
+                onChanged: (v) => editSettings(ref, (s) => s.copyWith(matchRefreshRate: v)),
+              ),
             ToggleBulb(
               label: 'Bias light',
               hint:

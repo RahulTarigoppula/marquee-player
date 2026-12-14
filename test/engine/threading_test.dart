@@ -118,7 +118,8 @@ void main() {
         expect(h.m.state.phase, LeaderPhase.searching);
         expect(h.m.state.hash, hash);
         expect(h.m.state.numeral, 2);
-        expect(h.searches.single.hash, hash);
+        // The search by name goes out alongside the one by fingerprint.
+        expect(h.searches.map((r) => r.hash), [hash, null]);
       });
     });
 
@@ -505,7 +506,8 @@ void main() {
       fakeAsync((a) {
         final h = Harness()..existing = (_) async => attachedSub;
         h.open(a);
-        expect(h.m.state.phase, LeaderPhase.flash);
+        // Found on this device: nothing was waited for, so the film starts without the flash.
+        expect(h.m.state.phase, LeaderPhase.done);
         a.elapse(const Duration(milliseconds: 100));
         expect(h.searches, isEmpty);
         expect(h.downloads, isEmpty);
@@ -547,7 +549,7 @@ void main() {
         fail = false;
         h.m.retry();
         a.elapse(const Duration(milliseconds: 100));
-        expect(h.searches.map((r) => r.hash), [hash, hash]);
+        expect(h.searches.map((r) => r.hash), [hash, null, hash, null]);
         expect(h.m.state.phase, LeaderPhase.done);
       });
       fakeAsync((a) {
@@ -564,7 +566,7 @@ void main() {
         h.m.retry();
         a.elapse(const Duration(milliseconds: 100));
         expect(h.downloads, ['1234567', '1234567']);
-        expect(h.searches, hasLength(1));
+        expect(h.searches, hasLength(2));
         expect(h.m.state.phase, LeaderPhase.done);
       });
     });

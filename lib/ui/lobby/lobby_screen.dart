@@ -3,6 +3,9 @@
 // ways in — Open file, Open link (or drop a file anywhere on desktop). Library: every video on
 // the device (library_view.dart).
 //
+// Home leads with the film's own picture (lobby_hero.dart); under it two rows of cards of one
+// size, each scrolling sideways. Ctrl+F on Home goes to the Library's search.
+//
 // Three shapes. A desktop window: the bar with the theme switch and both Open buttons, the tabs
 // under it. A phone upright: a bare bar with one Open button, and Home | Library as a full-width
 // row a thumb can hit. A phone on its side: all of it in one row, because there the height is
@@ -12,6 +15,7 @@ import 'dart:async';
 import 'package:clock/clock.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../engine/models/media.dart';
@@ -20,6 +24,7 @@ import '../../state/library.dart';
 import '../../state/providers.dart';
 import '../../theme/house.dart';
 import '../../theme/tokens.dart';
+import '../components/appear.dart';
 import '../components/kit.dart';
 import '../components/marquee_sign.dart';
 import '../components/primitives.dart';
@@ -37,6 +42,20 @@ const double kLobbyWide = 840;
 /// A short screen at least this wide has room for the title, the tabs and the actions in one
 /// row; a narrower one (a small split-screen window) keeps the tabs on a row of their own.
 const double kLobbyOneRow = 560;
+
+/// On a cold start the first cards of Home arrive one after another: this many, this far apart.
+const int kHomeArrivals = 6;
+const Duration kHomeArrivalStagger = Duration(milliseconds: 40);
+
+/// Whether Home has been on screen in this run of the app. Its cards make an entrance the
+/// first time only: coming back from a film, Home is simply there.
+class _HomeShown extends Notifier<bool> {
+  @override
+  bool build() => false;
+  void shown() => state = true;
+}
+
+final _homeShownProvider = NotifierProvider<_HomeShown, bool>(_HomeShown.new);
 
 /// The two ways in behind the phone bar's one Open button.
 enum _OpenWay { file, link }
@@ -59,10 +78,36 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
   Timer? _tick;
   late DateTime _now = clock.now();
 
+  /// This Lobby is the first of the run (a cold start), so Home's cards may make an entrance.
+  late final bool _cold;
+
+  /// Whether they do: settled on the first frame that has something to show, and only when
+  /// that frame is Home with films on it.
+  bool? _arrive;
+
   @override
   void initState() {
     super.initState();
+    _cold = !ref.read(_homeShownProvider);
+    HardwareKeyboard.instance.addHandler(_keys);
     _scheduleTick();
+  }
+
+  /// Ctrl+F on Home: the Library comes to the front with its search field ready to type in.
+  /// (On the Library tab the key is the Library's own.) Only while the Lobby is the page in
+  /// front: no menu or dialog above it.
+  bool _keys(KeyEvent e) {
+    if (e is! KeyDownEvent || !mounted) return false;
+    if (e.logicalKey != LogicalKeyboardKey.keyF || !HardwareKeyboard.instance.isControlPressed) {
+      return false;
+    }
+    if (ref.read(roomProvider) != Room.lobby) return false;
+    if (!(ModalRoute.of(context)?.isCurrent ?? true)) return false;
+    final view = ref.read(lobbyViewProvider).value;
+    if (view == null || view.tab != LobbyTab.home) return false;
+    ref.read(searchFocusRequestProvider.notifier).ask();
+    ref.read(lobbyViewProvider.notifier).setTab(LobbyTab.library);
+    return true;
   }
 
   /// The sky and the clock line move while the app stays open: wake on each new minute.
@@ -78,11 +123,38 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_keys);
     _tick?.cancel();
     super.dispose();
   }
 
   void _menu(LobbyCard c, Offset at) => unawaited(showCardMenu(context, ref, c, at));
+
+  void _itemMenu(LibraryItem i, Offset at) => unawaited(showItemMenu(context, ref, i, at));
+
+  /// Opens a played film from its picture at [from]: the picture flies to where the film
+  /// will be, and the film opens at once behind it.
+  void _open(LobbyCard c, Rect? from) {
+    startOpenFlight(
+      ref,
+      from: from,
+      frame: filmFrameFile(ref, card: c),
+      aspect: filmAspect(ref, c.locator),
+    );
+    unawaited(openCard(ref, c));
+  }
+
+  /// The same for the video that follows a finished one: opened as the Library opens it.
+  void _openNext(NextUp up, Rect? from) {
+    final w = up.next.width, h = up.next.height;
+    startOpenFlight(
+      ref,
+      from: from,
+      frame: filmFrameFile(ref, card: up.known, item: up.next),
+      aspect: w == null || h == null || w <= 0 || h <= 0 ? null : w / h,
+    );
+    unawaited(openLibraryItem(ref, up.next));
+  }
 
   /// The phone bar's Open button: two plain lines under it.
   Future<void> _openMenu(Offset at) async {
@@ -120,6 +192,14 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
       for (final c in library.value ?? const <LobbyCard>[])
         if (!pending.contains(c.id)) c,
     ];
+    if (!loading && _arrive == null) {
+      _arrive = _cold && !onLibrary && cards.isNotEmpty;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        // The entrance belongs to that one frame: a card built later is simply there.
+        _arrive = false;
+        if (mounted) ref.read(_homeShownProvider.notifier).shown();
+      });
+    }
     final settings = ref.watch(settingsValueProvider);
     final size = MediaQuery.sizeOf(context);
     final wide = size.width >= kLobbyWide;
@@ -211,6 +291,11 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
                   night: night,
                   drops: acceptsDrops(context),
                   dragOver: widget.dragOver,
+                  // A phone whose videos are one system question away: that is the way in.
+                  onShowVideos:
+                      ref.watch(deviceLibraryProvider.select((s) => s.value?.canAsk ?? false))
+                      ? () => unawaited(ref.read(deviceLibraryProvider.notifier).showMyVideos())
+                      : null,
                   onOpenFile: () => unawaited(openPickedFile(ref)),
                   onOpenUrl: () => unawaited(openUrl(context, ref)),
                   onLibrary: () => ref.read(lobbyViewProvider.notifier).setTab(LobbyTab.library),
@@ -223,36 +308,50 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
       );
     } else {
       final latest = cards.first;
+      // The film played last is finished and its folder has more: the hero offers that one.
+      final nextUp = ref.watch(homeNextProvider);
+      final heroNext = nextUp.hero?.finished.id == latest.id ? nextUp.hero : null;
+      // The card the hero already stands for (a next video that was itself stopped part-way).
+      final heroShows = heroNext?.known?.id;
       final inProgress = [
         for (final c in cards.skip(1))
-          if (isInProgress(c)) c,
+          if (isInProgress(c) && c.id != heroShows) c,
+      ];
+      // What follows a finished film in other folders: offered beside the films part-way.
+      final nexts = [
+        for (final up in nextUp.others)
+          if (!pending.contains(up.finished.id)) up,
       ];
       // Each film is on Home once: the hero and Continue watching have theirs already, and
-      // Recently played is whatever is left (and is not there at all when nothing is).
+      // Recently played is whatever is left (and is not there at all when nothing is). The
+      // film that was just finished is the first of it when the hero shows what follows.
       final recent = [
+        if (heroNext != null) latest,
         for (final c in cards.skip(1))
-          if (!isInProgress(c)) c,
+          if (!isInProgress(c) && c.id != heroShows) c,
       ];
       // A whole number of pixels: a hero that ends between two rows of pixels draws its
-      // backdrop's edge as a hairline across the screen (seen in the light theme).
+      // backdrop's edge as a hairline across the screen (seen in the light theme). Tall
+      // enough for the picture to lead, short enough for Resume to be on the first screen.
       final heroMin = short
-          ? 0.0
-          : (wide
-                    ? (size.height * 0.62).clamp(320.0, 560.0)
-                    : (size.height * 0.5).clamp(380.0, 520.0))
-                .roundToDouble();
+          ? (size.height * 0.86).roundToDouble()
+          : (wide ? (size.height * 0.72).clamp(420.0, 760.0).roundToDouble() : 0.0);
+      final cardWidth = homeCardWidth(wide: wide);
+      final arrive = _arrive ?? false;
       body = CustomScrollView(
         slivers: [
           SliverToBoxAdapter(
             child: LobbyHero(
               card: latest,
+              next: heroNext,
               wide: wide,
               short: short,
-              night: night,
               minHeight: heroMin,
               top: header,
-              onPlay: () => unawaited(openCard(ref, latest)),
-              onMenu: (at) => _menu(latest, at),
+              // Enter starts the film where there is a keyboard.
+              autofocus: acceptsDrops(context),
+              onPlay: (from) => heroNext == null ? _open(latest, from) : _openNext(heroNext, from),
+              onMenu: (at) => heroNext == null ? _menu(latest, at) : _itemMenu(heroNext.next, at),
             ),
           ),
           if (!wide)
@@ -282,15 +381,36 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
                 ),
               ),
             ),
-          if (inProgress.isNotEmpty) ...[
+          if (inProgress.isNotEmpty || nexts.isNotEmpty) ...[
             _Heading('Continue watching', margin: margin),
             SliverToBoxAdapter(
               child: _CardRow(
-                cards: inProgress,
-                cardWidth: wide ? 300 : 236,
+                key: const ValueKey('rail-continue'),
+                count: inProgress.length + nexts.length,
+                cardWidth: cardWidth,
                 margin: margin,
-                onOpen: (c) => unawaited(openCard(ref, c)),
-                onMenu: _menu,
+                arriveFrom: arrive ? 0 : null,
+                itemBuilder: (context, i) {
+                  if (i < inProgress.length) {
+                    final c = inProgress[i];
+                    return FilmCard(
+                      key: ValueKey('row-${c.id}'),
+                      card: c,
+                      width: cardWidth,
+                      onOpen: () => _open(c, null),
+                      onOpenFrom: (from) => _open(c, from),
+                      onMenu: (at) => _menu(c, at),
+                    );
+                  }
+                  final up = nexts[i - inProgress.length];
+                  return NextFilmCard(
+                    key: ValueKey('next-${up.next.locator}'),
+                    up: up,
+                    width: cardWidth,
+                    onOpen: (from) => _openNext(up, from),
+                    onMenu: (at) => _itemMenu(up.next, at),
+                  );
+                },
               ),
             ),
           ],
@@ -300,13 +420,26 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
               trailing: recent.length == 1 ? '1 video' : '${recent.length} videos',
               margin: margin,
             ),
-            SliverPadding(
-              padding: EdgeInsets.symmetric(horizontal: margin),
-              sliver: _CardGrid(
-                cards: recent,
-                minCardWidth: wide ? 232 : 150,
-                onOpen: (c) => unawaited(openCard(ref, c)),
-                onMenu: _menu,
+            // A row like the one above, with cards of the same size, built as it scrolls: a
+            // long history costs the first frame nothing.
+            SliverToBoxAdapter(
+              child: _CardRow(
+                key: const ValueKey('rail-recent'),
+                count: recent.length,
+                cardWidth: cardWidth,
+                margin: margin,
+                arriveFrom: arrive ? inProgress.length + nexts.length : null,
+                itemBuilder: (context, i) {
+                  final c = recent[i];
+                  return FilmCard(
+                    key: ValueKey('recent-${c.id}'),
+                    card: c,
+                    width: cardWidth,
+                    onOpen: () => _open(c, null),
+                    onOpenFrom: (from) => _open(c, from),
+                    onMenu: (at) => _menu(c, at),
+                  );
+                },
               ),
             ),
           ],
@@ -504,12 +637,23 @@ class _Heading extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.baseline,
           textBaseline: TextBaseline.alphabetic,
           children: [
-            Semantics(
-              header: true,
-              child: Text(text, style: Txt.body(Tokens.textLg, p.ink, weight: FontWeight.w600)),
+            // Takes the room the count leaves, on two lines if large text needs them.
+            Expanded(
+              child: Semantics(
+                header: true,
+                label: text,
+                excludeSemantics: true,
+                // The brand's face, in capitals: +0.06 em at this size ([Txt.display]).
+                child: Text(
+                  text.toUpperCase(),
+                  style: Txt.display(Tokens.textXl, p.ink, weight: FontWeight.w800),
+                ),
+              ),
             ),
-            const Spacer(),
-            if (trailing != null) Text(trailing!, style: Txt.mono(Tokens.textXs, p.inkFaint)),
+            if (trailing != null) ...[
+              const SizedBox(width: Tokens.space3),
+              Text(trailing!, style: Txt.mono(Tokens.textXs, p.inkFaint)),
+            ],
           ],
         ),
       ),
@@ -517,20 +661,25 @@ class _Heading extends StatelessWidget {
   }
 }
 
-/// A horizontal row of cards. A mouse wheel scrolls it sideways (desktop has no other way short
-/// of dragging the scrollbar); touch drags as usual.
+/// A horizontal row of cards, built as it scrolls (a history of two hundred films builds the
+/// few on screen). A mouse wheel scrolls it sideways (desktop has no other way short of
+/// dragging the scrollbar); touch drags as usual.
 class _CardRow extends StatefulWidget {
-  final List<LobbyCard> cards;
+  final int count;
   final double cardWidth;
   final double margin;
-  final ValueChanged<LobbyCard> onOpen;
-  final void Function(LobbyCard, Offset) onMenu;
+  final IndexedWidgetBuilder itemBuilder;
+
+  /// Set on a cold start: the cards make an entrance, one after another, and this is the
+  /// place of the row's first card in that line (the rows above come first).
+  final int? arriveFrom;
   const _CardRow({
-    required this.cards,
+    super.key,
+    required this.count,
     required this.cardWidth,
     required this.margin,
-    required this.onOpen,
-    required this.onMenu,
+    required this.itemBuilder,
+    this.arriveFrom,
   });
 
   @override
@@ -539,6 +688,17 @@ class _CardRow extends StatefulWidget {
 
 class _CardRowState extends State<_CardRow> {
   final _scroll = ScrollController();
+
+  /// Only the cards of the row's first frame arrive; one scrolled into view later is there.
+  late int? _arriveFrom = widget.arriveFrom;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_arriveFrom != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _arriveFrom = null);
+    }
+  }
 
   @override
   void dispose() {
@@ -565,7 +725,7 @@ class _CardRowState extends State<_CardRow> {
 
   @override
   Widget build(BuildContext context) {
-    final cardH = widget.cardWidth * 9 / 16 + kCardTextHeight;
+    final cardH = widget.cardWidth * 9 / 16 + cardTextHeight(context);
     return Listener(
       onPointerSignal: _wheel,
       child: SizedBox(
@@ -575,66 +735,28 @@ class _CardRowState extends State<_CardRow> {
           scrollDirection: Axis.horizontal,
           clipBehavior: Clip.none,
           padding: EdgeInsets.symmetric(horizontal: widget.margin, vertical: Tokens.space2),
-          itemCount: widget.cards.length,
+          itemCount: widget.count,
           separatorBuilder: (_, _) => const SizedBox(width: Tokens.space4),
           itemBuilder: (context, i) {
-            final c = widget.cards[i];
-            return FilmCard(
-              key: ValueKey('row-${c.id}'),
-              card: c,
-              width: widget.cardWidth,
-              onOpen: () => widget.onOpen(c),
-              onMenu: (at) => widget.onMenu(c, at),
+            final card = widget.itemBuilder(context, i);
+            final place = (_arriveFrom ?? kHomeArrivals) + i;
+            // The same wrapper whether or not it moves, so a card keeps its state when the
+            // row is built again after the entrance.
+            if (i >= kHomeArrivals) return card;
+            return Appear(
+              // Not the card's own key: a finder (and the framework) must see it once.
+              key: ValueKey<(String, Key?)>(('arrives', card.key)),
+              show: true,
+              style: AppearStyle.card,
+              appearOnMount: place < kHomeArrivals,
+              delay: kHomeArrivalStagger * place,
+              child: card,
             );
           },
         ),
       ),
     );
   }
-}
-
-/// The rest of the films, as a lazy grid (a sliver): as many columns as fit at [minCardWidth],
-/// at least two. Only the cards on screen are built and only their pictures decoded, so a long
-/// history costs the first frame nothing — the Library's grid is made the same way.
-class _CardGrid extends StatelessWidget {
-  final List<LobbyCard> cards;
-  final double minCardWidth;
-  final ValueChanged<LobbyCard> onOpen;
-  final void Function(LobbyCard, Offset) onMenu;
-  const _CardGrid({
-    required this.cards,
-    required this.minCardWidth,
-    required this.onOpen,
-    required this.onMenu,
-  });
-
-  @override
-  Widget build(BuildContext context) => SliverLayoutBuilder(
-    builder: (context, constraints) {
-      const gap = Tokens.space4;
-      final width = constraints.crossAxisExtent;
-      final cols = ((width + gap) / (minCardWidth + gap)).floor().clamp(2, 8);
-      final w = (width - gap * (cols - 1)) / cols;
-      return SliverGrid(
-        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: cols,
-          crossAxisSpacing: gap,
-          mainAxisSpacing: Tokens.space6,
-          mainAxisExtent: w * 9 / 16 + kCardTextHeight,
-        ),
-        delegate: SliverChildBuilderDelegate((context, i) {
-          final card = cards[i];
-          return FilmCard(
-            key: ValueKey('grid-${card.id}'),
-            card: card,
-            width: w,
-            onOpen: () => onOpen(card),
-            onMenu: (at) => onMenu(card, at),
-          );
-        }, childCount: cards.length),
-      );
-    },
-  );
 }
 
 class _EmptyLobby extends StatelessWidget {
@@ -649,6 +771,10 @@ class _EmptyLobby extends StatelessWidget {
   final VoidCallback onOpenFile;
   final VoidCallback onOpenUrl;
   final VoidCallback onLibrary;
+
+  /// Set on a phone that has not been asked for its videos yet: "Show my videos" is then the
+  /// main button, and picking a file or a link the other two.
+  final VoidCallback? onShowVideos;
   const _EmptyLobby({
     required this.wide,
     required this.short,
@@ -658,12 +784,14 @@ class _EmptyLobby extends StatelessWidget {
     required this.onOpenFile,
     required this.onOpenUrl,
     required this.onLibrary,
+    this.onShowVideos,
   });
 
   @override
   Widget build(BuildContext context) {
     final p = House.paletteOf(context);
     final big = wide && !short;
+    final ask = onShowVideos;
     final content = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -678,11 +806,20 @@ class _EmptyLobby extends StatelessWidget {
           spacing: Tokens.space3,
           runSpacing: Tokens.space3,
           children: [
+            if (ask != null)
+              HouseButton(
+                key: const ValueKey('show-my-videos'),
+                label: 'Show my videos',
+                icon: 'library',
+                kind: ButtonKind.primary,
+                large: true,
+                onPressed: ask,
+              ),
             HouseButton(
               key: const ValueKey('open-file'),
               label: 'Open a video',
               icon: 'folder-open',
-              kind: ButtonKind.primary,
+              kind: ask == null ? ButtonKind.primary : ButtonKind.secondary,
               large: true,
               onPressed: onOpenFile,
             ),
@@ -706,9 +843,12 @@ class _EmptyLobby extends StatelessWidget {
             style: Txt.body(Tokens.textSm, dragOver ? p.accent : p.inkMuted),
           ),
         ],
-        // Nothing played yet: the videos already on the device are one tap away.
-        const SizedBox(height: Tokens.space3),
-        TextAction('Browse the videos on this device', onTap: onLibrary),
+        // Nothing played yet: the videos already on the device are one tap away (and when the
+        // main button is that tap, it is not said twice).
+        if (ask == null) ...[
+          const SizedBox(height: Tokens.space3),
+          TextAction('Browse the videos on this device', onTap: onLibrary),
+        ],
       ],
     );
     return Padding(

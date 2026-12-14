@@ -5,6 +5,9 @@
 // The 10 Hz rule: the panel watches the playback stream through ONE `select` (tracks, the
 // selected ids, the rate, the current chapter), so a tick that only moves the clock rebuilds
 // nothing here and a slider being dragged is never rebuilt from under the thumb.
+//
+// A list opened from another (More → Picture) slides in from the right as the one it came
+// from fades out to the left, and back the other way: the viewer sees where they went.
 import 'dart:async';
 import 'dart:io' show Platform;
 
@@ -15,12 +18,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../engine/models/models.dart';
 import '../../engine/picture.dart';
 import '../../engine/playback.dart';
-import '../../engine/sentences.dart' show languageName;
+import '../../engine/sentences.dart' show kUnknownLanguage, languageName;
+import '../../engine/tickets.dart' show thousands;
 import '../../platform/window.dart';
 import '../../player/engine.dart';
 import '../../state/providers.dart';
 import '../../state/session.dart';
+import '../../theme/house.dart';
 import '../../theme/tokens.dart';
+import '../booth/booth_sheet.dart' show BoothSection, boothStartProvider;
+import '../components/appear.dart';
 import '../components/kit.dart';
 import 'controls/controls_bar.dart';
 import 'controls/widgets.dart';
@@ -43,8 +50,30 @@ String attachedSubtitleLabel(String language, {required bool sidecar}) =>
     '${trackName(language, null, fallback: 'Subtitles')} · '
     '${sidecar ? 'next to the video' : 'downloaded'}';
 
-/// The one name of the subtitle sheet (find, timing, look), wherever a menu offers it.
+/// The one name of the subtitle panel (timing, look), wherever a menu offers it.
 const String kSubtitleOptions = 'Subtitle options…';
+
+/// The Subtitles menu's way to the search, which is the same panel opened at its search.
+const String kFindSubtitlesOnline = 'Find subtitles online…';
+
+/// The heading over the subtitles a search has already found for this video.
+const String kFoundOnline = 'Found online';
+
+/// How many found subtitles the menu offers; the rest are in the panel.
+const int kFoundOnlineRows = 3;
+
+/// A found subtitle's row: `English · made for this file`, or `English · by name` for one
+/// matched by the file's name only (its timing was never checked against this file).
+String foundSubtitleLabel(SubtitleCandidate c) =>
+    '${trackName(c.language, null, fallback: kUnknownLanguage)} · '
+    '${c.moviehashMatch ? 'made for this file' : 'by name'}';
+
+/// What is said beside it: how many people downloaded it (`48,210 downloads`), when known.
+String? foundSubtitleDetail(SubtitleCandidate c) => switch (c.downloadCount) {
+  <= 0 => null,
+  1 => '1 download',
+  final n => '${thousands(n)} downloads',
+};
 
 /// The Subtitles menu's own way to the timing rule, in the words of the complaint.
 const String kSubtitleTiming = 'Subtitles too early or late?';
@@ -69,7 +98,7 @@ int? _currentChapter(List<Chapter> chapters, Duration position) {
   return current;
 }
 
-class MenuPanel extends ConsumerWidget {
+class MenuPanel extends StatefulWidget {
   final AuditoriumMenu menu;
   final bool canGoBack, desktop;
   final double maxHeight;
@@ -110,7 +139,117 @@ class MenuPanel extends ConsumerWidget {
   });
 
   @override
+  State<MenuPanel> createState() => _MenuPanelState();
+}
+
+class _MenuPanelState extends State<MenuPanel> {
+  /// The lists this one was opened from, nearest last: a step to the last of them is a step
+  /// back, anything else a step in.
+  final _trail = <AuditoriumMenu>[];
+
+  /// The list on its way out, and whether the step that sent it was a step back.
+  AuditoriumMenu? _leaving;
+  bool _back = false;
+
+  /// False until the first step: the panel's own entrance brings the first list in.
+  bool _stepped = false;
+
+  /// One key a list, for as long as the panel is open: the list that leaves moves out of the
+  /// layout (see [build]), and must take its state along or it would be gone in one frame
+  /// instead of fading out.
+  final _pages = <AuditoriumMenu, GlobalKey>{};
+
+  @override
+  void didUpdateWidget(MenuPanel old) {
+    super.didUpdateWidget(old);
+    final next = widget.menu;
+    if (next == old.menu) return;
+    _stepped = true;
+    if (_trail.isNotEmpty && _trail.last == next) {
+      _trail.removeLast();
+      _back = true;
+    } else {
+      _trail.add(old.menu);
+      _back = false;
+    }
+    if (!widget.canGoBack) _trail.clear();
+    _leaving = old.menu;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final current = widget.menu;
+    final leaving = _leaving == current ? null : _leaving;
+    // In from the right and out to the left on the way in; mirrored on the way back.
+    final enter = _back ? AppearStyle.submenu.mirrored : AppearStyle.submenu;
+    final exit = _back ? AppearStyle.submenu : AppearStyle.submenu.mirrored;
+    Widget page(AuditoriumMenu m) => Appear(
+      key: _pages.putIfAbsent(m, GlobalKey.new),
+      show: m == current,
+      style: m == current ? enter : exit,
+      appearOnMount: _stepped,
+      onHidden: () {
+        if (mounted && _leaving == m) setState(() => _leaving = null);
+      },
+      child: _MenuPage(panel: widget, menu: m),
+    );
+    return Stack(
+      clipBehavior: Clip.none,
+      fit: widget.fill ? StackFit.expand : StackFit.loose,
+      alignment: Alignment.bottomRight,
+      children: [
+        // Out of the layout: the panel is at once the size of the list that is arriving.
+        if (leaving != null)
+          if (widget.fill)
+            Positioned.fill(child: page(leaving))
+          else
+            Positioned(right: 0, bottom: 0, child: page(leaving)),
+        page(current),
+      ],
+    );
+  }
+}
+
+/// A heading between two groups of rows in a menu ("Found online").
+class _MenuHeading extends StatelessWidget {
+  final String text;
+  const _MenuHeading(this.text);
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(Tokens.space4, Tokens.space2, Tokens.space4, Tokens.space1),
+    child: Semantics(
+      header: true,
+      child: Text(text.toUpperCase(), style: Txt.label(House.paletteOf(context).inkFaint)),
+    ),
+  );
+}
+
+/// One list of the panel, built from the live session.
+class _MenuPage extends ConsumerWidget {
+  final MenuPanel panel;
+  final AuditoriumMenu menu;
+  const _MenuPage({required this.panel, required this.menu});
+
+  @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final MenuPanel(
+      :canGoBack,
+      :desktop,
+      :maxHeight,
+      :onBack,
+      :onClose,
+      :onOpen,
+      :onPickSubtitle,
+      :onBooth,
+      :onCueSheet,
+      :onDetails,
+      :onSync,
+      :onGestures,
+      :onRotate,
+      :orientation,
+      :fill,
+    ) = panel;
     final s = ref.watch(sessionProvider);
     if (s == null) return const SizedBox.shrink();
     final e = s.engine;
@@ -133,7 +272,9 @@ class MenuPanel extends ConsumerWidget {
         );
       }),
     );
-    final st = ref.watch(settingsValueProvider.select((x) => (fx: x.audioFx, repeat: x.repeat)));
+    final st = ref.watch(
+      settingsValueProvider.select((x) => (fx: x.audioFx, repeat: x.repeat, hw: x.hwdec != 'no')),
+    );
     final pic = s.picture;
 
     void then(Future<void> Function() f) {
@@ -159,54 +300,99 @@ class MenuPanel extends ConsumerWidget {
     ];
     final second = pb.subs.where((t) => t.id == pb.sid2).firstOrNull;
 
+    /// The subtitle panel, opened at the part the row names.
+    void booth(BoothSection at) {
+      ref.read(boothStartProvider.notifier).set(at);
+      onBooth();
+    }
+
+    // What the search found for this video and the viewer has not taken: the best three,
+    // one tap away. (The one that is already attached has its own row among the tracks.)
+    final picked = attached is ExternalSubtitle ? s.threading.picked?.candidate : null;
+    final found = [
+      for (final c in s.threading.candidates)
+        if (picked == null ||
+            c.candidate.provider != picked.provider ||
+            c.candidate.id != picked.id)
+          c,
+    ].take(kFoundOnlineRows).toList();
+
     final (String title, List<Widget> rows) = switch (menu) {
       AuditoriumMenu.subtitles => (
         'Subtitles',
-        list([
-          MenuEntry('Off', selected: !_isTrack(pb.sid), onTap: () => then(n.subtitlesOff)),
-          if (attached is ExternalSubtitle)
-            MenuEntry(
-              attachedSubtitleLabel(
-                attached.language,
-                sidecar: attached.provider == SubtitleProvider.sidecar,
+        [
+          ...list([
+            MenuEntry('Off', selected: !_isTrack(pb.sid), onTap: () => then(n.subtitlesOff)),
+            if (attached is ExternalSubtitle)
+              MenuEntry(
+                attachedSubtitleLabel(
+                  attached.language,
+                  sidecar: attached.provider == SubtitleProvider.sidecar,
+                ),
+                // Found by name only: its timing was never checked against this file.
+                detail: attached.syncedByHash ? null : 'check timing',
+                selected: attachedId != null && pb.sid == attachedId,
+                onTap: () => then(n.useAttachedSubtitle),
               ),
-              // Found by name only: its timing was never checked against this file.
-              detail: attached.syncedByHash ? null : 'check timing',
-              selected: attachedId != null && pb.sid == attachedId,
-              onTap: () => then(n.useAttachedSubtitle),
-            ),
-          for (final t in pb.subs.where((t) => t.id != attachedId))
-            MenuEntry(
-              trackName(
-                t.language,
-                t.title,
-                fallback: e.isExternal(t.id) ? 'Subtitle file' : 'Track ${t.id}',
+            for (final t in pb.subs.where((t) => t.id != attachedId))
+              MenuEntry(
+                trackName(
+                  t.language,
+                  t.title,
+                  fallback: e.isExternal(t.id) ? 'Subtitle file' : 'Track ${t.id}',
+                ),
+                selected: t.id == pb.sid,
+                onTap: () => then(() => n.selectSubtitle(t.id)),
               ),
-              selected: t.id == pb.sid,
-              onTap: () => then(() => n.selectSubtitle(t.id)),
-            ),
-          if (seconds.isNotEmpty || _isTrack(pb.sid2))
+            if (seconds.isNotEmpty || _isTrack(pb.sid2))
+              MenuEntry(
+                'Second subtitle',
+                icon: 'captions',
+                detail: second == null
+                    ? null
+                    : trackName(second.language, null, fallback: 'Track ${second.id}'),
+                opens: true,
+                onTap: () => onOpen(AuditoriumMenu.secondSubtitle),
+              ),
+            // Only with subtitles to move (or already moved): the most common complaint about
+            // them gets a row of its own, straight to the rule.
+            if (_isTrack(pb.sid) || s.delayMs != 0)
+              MenuEntry(
+                kSubtitleTiming,
+                icon: 'timer',
+                detail: s.delayMs == 0 ? null : delayLabel(s.delayMs),
+                onTap: onSync,
+              ),
+          ]),
+          // A tap downloads that one (the only thing in this menu that uses up a download).
+          // No hairline over the heading: on a small phone held sideways every row down to
+          // "Subtitle options…" has to fit without scrolling, and the heading divides enough.
+          if (found.isNotEmpty) ...[
+            const _MenuHeading(kFoundOnline),
+            ...list([
+              for (final c in found)
+                MenuEntry(
+                  foundSubtitleLabel(c.candidate),
+                  icon: 'download',
+                  detail: foundSubtitleDetail(c.candidate),
+                  onTap: () => then(() => n.pick(c)),
+                ),
+            ]),
+          ],
+          ...list([
             MenuEntry(
-              'Second subtitle',
-              icon: 'captions',
-              detail: second == null
-                  ? null
-                  : trackName(second.language, null, fallback: 'Track ${second.id}'),
-              opens: true,
-              onTap: () => onOpen(AuditoriumMenu.secondSubtitle),
+              kFindSubtitlesOnline,
+              icon: 'search',
+              onTap: () => booth(BoothSection.search),
             ),
-          // Only with subtitles to move (or already moved): the most common complaint about
-          // them gets a row of its own, straight to the rule.
-          if (_isTrack(pb.sid) || s.delayMs != 0)
             MenuEntry(
-              kSubtitleTiming,
-              icon: 'timer',
-              detail: s.delayMs == 0 ? null : delayLabel(s.delayMs),
-              onTap: onSync,
+              kSubtitleOptions,
+              icon: 'sliders-horizontal',
+              onTap: () => booth(BoothSection.timing),
             ),
-          MenuEntry('Load subtitle file…', icon: 'file-plus', onTap: onPickSubtitle),
-          MenuEntry(kSubtitleOptions, icon: 'sliders-horizontal', onTap: onBooth),
-        ]),
+            MenuEntry('Load subtitle file…', icon: 'file-plus', onTap: onPickSubtitle),
+          ]),
+        ],
       ),
       AuditoriumMenu.secondSubtitle => (
         'Second subtitle',
@@ -293,7 +479,7 @@ class MenuPanel extends ConsumerWidget {
                 r == 1 ? 'Normal' : speedLabel(r),
                 detail: r == 1 ? '1×' : null,
                 selected: (pb.rate - r).abs() < 0.01,
-                onTap: () => then(() => e.setRate(r)),
+                onTap: () => then(() => n.setRate(r)),
               ),
           ]),
           const MenuDivider(),
@@ -305,7 +491,7 @@ class MenuPanel extends ConsumerWidget {
               max: kMaxSpeed,
               divisions: ((kMaxSpeed - kMinSpeed) / kSpeedStep).round(),
               valueText: speedLabel(snapSpeed(pb.rate)),
-              onChanged: (v) => unawaited(e.setRate(snapSpeed(v))),
+              onChanged: (v) => unawaited(n.setRate(snapSpeed(v))),
             ),
           ),
         ],
@@ -352,6 +538,13 @@ class MenuPanel extends ConsumerWidget {
             label: 'Fix comb lines (deinterlace)',
             value: pic.deinterlace,
             onChanged: (v) => picture(pic.copyWith(deinterlace: v)),
+          ),
+          // The fix for a picture that flickers or comes out green: at once, on this video,
+          // and kept as the setting.
+          MenuToggle(
+            label: 'Hardware decoding',
+            value: st.hw,
+            onChanged: (v) => unawaited(n.setHardwareDecoding(v)),
           ),
           MenuRow(
             entry: MenuEntry(
@@ -505,11 +698,20 @@ class MenuPanel extends ConsumerWidget {
             kSubtitleOptions,
             icon: 'sliders-horizontal',
             detail: desktop ? 'S' : null,
-            onTap: onBooth,
+            onTap: () => booth(BoothSection.top),
           ),
           if (desktop)
             MenuEntry('Keyboard shortcuts', icon: 'info', detail: '?', onTap: onCueSheet),
           if (onGestures != null) MenuEntry('Touch gestures', icon: 'info', onTap: onGestures),
+          // The video waits (paused) while Settings is open, and plays again on the way back.
+          MenuEntry(
+            'Settings',
+            icon: 'settings-2',
+            onTap: () {
+              onClose();
+              ref.read(roomProvider.notifier).go(Room.ticketOffice);
+            },
+          ),
         ]),
       ),
     };

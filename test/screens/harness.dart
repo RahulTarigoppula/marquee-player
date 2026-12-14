@@ -3,8 +3,8 @@
 // `screenshots` branch — the only way to look at the Flutter UI from a machine that cannot run it.
 import 'dart:async';
 import 'dart:io';
-import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:clock/clock.dart';
 import 'package:drift/native.dart';
@@ -24,6 +24,10 @@ import 'package:marquee/state/providers.dart';
 import 'package:marquee/state/thumbnails.dart';
 import 'package:marquee/theme/house.dart';
 import 'package:marquee/theme/tokens.dart';
+
+import 'fake_frames.dart';
+
+export 'fake_frames.dart' show FilmScene;
 
 const kDesktop = Size(1280, 800);
 const kPhone = Size(412, 915);
@@ -130,43 +134,95 @@ List<LobbyCard> sampleLibrary() {
 
 // ───────────────────────────── fake film frames ─────────────────────────────
 
-/// Writes stand-in "frames" for media ids 1, 2, 3 and 5 (4 keeps its title card) into a temp
-/// folder, as the Auditorium would. Pure Dart PNGs (named .jpg like the real ones — decoders
-/// sniff the bytes), so no engine call is needed to make them.
+/// A frame is written as wide as the app's own are (lib/player/thumbnailer.dart), so a card
+/// and Home's main picture are as sharp or as soft here as with a real one.
+const int _frameWidth = 640, _frameHeight = 360;
+
+/// The picture each played film shows (media ids of [sampleLibrary]; 4 keeps its title card).
+/// 1 is the dark frame and 3 the bright one: see [FilmScene].
+const Map<int, (FilmScene, int)> _playedScenes = {
+  1: (FilmScene.nightStreet, 0), // The Third Man
+  2: (FilmScene.valley, 0), // Spirited Away
+  3: (FilmScene.office, 3), // Severance, episode 3
+  5: (FilmScene.neon, 0), // Chungking Express
+};
+
+/// The picture a file in the device library shows. A film has the same picture as its played
+/// card, each episode of a show is another take of the same place, and anything else takes
+/// the next scene in turn.
+(FilmScene, int) _sceneFor(String name, int index) {
+  final n = name.toLowerCase();
+  final episode = int.tryParse(RegExp(r's\d+e(\d+)').firstMatch(n)?.group(1) ?? '') ?? 0;
+  if (n.contains('third.man')) return (FilmScene.nightStreet, 0);
+  if (n.contains('spirited')) return (FilmScene.valley, 0);
+  if (n.contains('chungking')) return (FilmScene.neon, 0);
+  if (n.contains('severance')) return (FilmScene.office, episode);
+  if (n.contains('paprika')) return (FilmScene.seaDusk, 0);
+  if (n.contains('beach')) return (FilmScene.beach, 0);
+  if (n.contains('birthday')) return (FilmScene.lamplit, 0);
+  return (FilmScene.values[index % FilmScene.values.length], index);
+}
+
+/// Each picture is drawn once per test file, however many tests ask for it.
+final Map<(FilmScene, int), Uint8List> _framePngs = {};
+
+/// [scene] as the bytes of a PNG file. Pure Dart, so no engine call is needed to make one.
+Uint8List _framePng(FilmScene scene, int seed) => _framePngs.putIfAbsent((scene, seed), () {
+  final rgba = filmFrameRgba(scene, _frameWidth, _frameHeight, seed: seed);
+  final scanlines = Uint8List((_frameWidth * 3 + 1) * _frameHeight);
+  var o = 0;
+  for (var y = 0; y < _frameHeight; y++) {
+    scanlines[o++] = 0; // filter: none
+    for (var x = 0; x < _frameWidth; x++) {
+      final i = (y * _frameWidth + x) * 4;
+      scanlines[o++] = rgba[i];
+      scanlines[o++] = rgba[i + 1];
+      scanlines[o++] = rgba[i + 2];
+    }
+  }
+  return _png(_frameWidth, _frameHeight, scanlines);
+});
+
+/// Writes stand-in frames for media ids 1, 2, 3 and 5 (4 keeps its title card) into a temp
+/// folder, as the Auditorium would. They are pictures, not flat colour (see fake_frames.dart):
+/// PNGs named .jpg like the real ones (decoders sniff the bytes).
 Directory fakeThumbnails() {
   final dir = Directory.systemTemp.createTempSync('marquee-thumbs');
-  const scenes = {
-    // id: (top colour, bottom colour, light colour, light x, light y)
-    1: (0xFF1C2230, 0xFF0B0B0F, 0xFFE8C88A, 0.72, 0.30), // night street, one lamp
-    2: (0xFF7FB2D8, 0xFF3F6B3A, 0xFFFFF1C9, 0.25, 0.22), // sky over a green valley
-    3: (0xFFE9EEF0, 0xFF5E8C86, 0xFFFFFFFF, 0.50, 0.15), // white office, teal floor
-    5: (0xFF1E3A2F, 0xFF120E15, 0xFFFF7A59, 0.35, 0.55), // neon-lit corridor
-  };
-  for (final MapEntry(key: id, value: s) in scenes.entries) {
-    final (top, bottom, light, lx, ly) = s;
-    File(thumbnailPath(dir, id)).writeAsBytesSync(_scene(320, 180, top, bottom, light, lx, ly));
+  for (final MapEntry(key: id, value: (scene, seed)) in _playedScenes.entries) {
+    File(thumbnailPath(dir, id)).writeAsBytesSync(_framePng(scene, seed));
   }
   return dir;
 }
 
-Uint8List _scene(int w, int h, int top, int bottom, int light, double lx, double ly) {
-  int ch(int c, int shift) => (c >> shift) & 0xFF;
-  double mix(int a, int b, double t) => a + (b - a) * t;
-  final raw = BytesBuilder();
-  for (var y = 0; y < h; y++) {
-    raw.addByte(0); // filter: none
-    final t = y / (h - 1);
-    for (var x = 0; x < w; x++) {
-      final dx = x / w - lx;
-      final dy = (y / h - ly) * h / w;
-      final glow = math.exp(-(dx * dx + dy * dy) * 40);
-      for (final shift in const [16, 8, 0]) {
-        final base = mix(ch(top, shift), ch(bottom, shift), t);
-        raw.addByte(mix(base.round(), ch(light, shift), glow * 0.85).round().clamp(0, 255));
-      }
-    }
-  }
-  return _png(w, h, raw.toBytes());
+/// A film's picture as a widget that fills its box, for a room that plays one (the player
+/// has no thumbnail file to read: its picture is the video). Drawn and decoded here with real
+/// async, so call it BEFORE [shoot]:
+///
+///     final film = await fakeFilmPicture(t, scene: FilmScene.office);
+///     await shoot(t, 'name', Stack(children: [film, controls]));
+Future<Widget> fakeFilmPicture(
+  WidgetTester tester, {
+  FilmScene scene = FilmScene.nightStreet,
+  int seed = 0,
+  int width = 960,
+  int height = 540,
+  BoxFit fit = BoxFit.cover,
+}) async {
+  final image = await tester.runAsync(() {
+    final done = Completer<ui.Image>();
+    ui.decodeImageFromPixels(
+      filmFrameRgba(scene, width, height, seed: seed),
+      width,
+      height,
+      ui.PixelFormat.rgba8888,
+      done.complete,
+    );
+    return done.future;
+  });
+  addTearDown(image!.dispose);
+  return SizedBox.expand(
+    child: RawImage(image: image, fit: fit, filterQuality: FilterQuality.medium),
+  );
 }
 
 Uint8List _png(int w, int h, Uint8List scanlines) {
@@ -213,22 +269,38 @@ Future<void> scrollTo(WidgetTester tester, Finder target) async {
 /// Decodes every frame in [dir] into the image cache with real async, BEFORE the room is
 /// pumped: inside the fake-async test zone a file read never completes, so a card would show
 /// its title card forever. Uses the same provider the cards draw ([thumbnailImage]).
+///
+/// A card decodes its frame at the width it is drawn at, one of a few fixed steps
+/// ([kThumbnailDecodeWidths]), and each step is its own entry in the image cache: every one
+/// is decoded here, so whatever size a card, a list row or Home's main picture asks for is
+/// already there.
 Future<void> _precacheFrames(WidgetTester tester, Directory dir) async {
+  // Seventeen frames at eight widths is more than the cache's usual 100 MB allows for.
+  final cache = PaintingBinding.instance.imageCache;
+  if (cache.maximumSizeBytes < _frameCacheBytes) cache.maximumSizeBytes = _frameCacheBytes;
   await tester.runAsync(() async {
     for (final f in dir.listSync().whereType<File>()) {
-      final done = Completer<void>();
-      final stream = thumbnailImage(f).resolve(ImageConfiguration.empty);
-      void finish() {
-        if (!done.isCompleted) done.complete();
-      }
+      for (final width in kThumbnailDecodeWidths) {
+        final done = Completer<void>();
+        final stream = thumbnailImage(
+          f,
+          width: width.toDouble(),
+          max: kHeroDecodeWidth,
+        ).resolve(ImageConfiguration.empty);
+        void finish() {
+          if (!done.isCompleted) done.complete();
+        }
 
-      final listener = ImageStreamListener((_, _) => finish(), onError: (_, _) => finish());
-      stream.addListener(listener);
-      await done.future.timeout(const Duration(seconds: 10), onTimeout: () {});
-      stream.removeListener(listener);
+        final listener = ImageStreamListener((_, _) => finish(), onError: (_, _) => finish());
+        stream.addListener(listener);
+        await done.future.timeout(const Duration(seconds: 10), onTimeout: () {});
+        stream.removeListener(listener);
+      }
     }
   });
 }
+
+const int _frameCacheBytes = 512 << 20;
 
 // ───────────────────────────── the device library ─────────────────────────────
 
@@ -438,20 +510,10 @@ List<LobbyCard> sampleLibraryHistory({bool android = false}) {
 /// frames of [fakeThumbnails]. Items without a known length keep their title card, as a file
 /// the thumbnailer has not reached yet would.
 void fakeLibraryThumbnails(Directory dir, List<LibraryItem> items) {
-  const scenes = [
-    (0xFF2B3A55, 0xFF0C0B10, 0xFFF2D7A0, 0.30, 0.35),
-    (0xFF6D8FB3, 0xFF2F4B3A, 0xFFFFF4D6, 0.70, 0.25),
-    (0xFF3A2A44, 0xFF100D14, 0xFFE0525C, 0.55, 0.50),
-    (0xFFD9E3E6, 0xFF4E7C78, 0xFFFFFFFF, 0.45, 0.20),
-    (0xFF473222, 0xFF140E0A, 0xFFFFC56E, 0.25, 0.45),
-    (0xFF1D3B3A, 0xFF0A1112, 0xFF8FE3C8, 0.65, 0.40),
-  ];
   for (var i = 0; i < items.length; i++) {
     if (items[i].durationMs == null) continue;
-    final (top, bottom, light, lx, ly) = scenes[i % scenes.length];
-    File(
-      libraryThumbPath(dir, thumbKey(items[i])),
-    ).writeAsBytesSync(_scene(320, 180, top, bottom, light, lx, ly));
+    final (scene, seed) = _sceneFor(items[i].name, i);
+    File(libraryThumbPath(dir, thumbKey(items[i]))).writeAsBytesSync(_framePng(scene, seed));
   }
 }
 
@@ -460,7 +522,8 @@ void fakeLibraryThumbnails(Directory dir, List<LibraryItem> items) {
 /// Overrides that keep every plugin and the database out of a screenshot. [thumbnails] is the
 /// frame folder (see [fakeThumbnails] and [fakeLibraryThumbnails]); an empty temp folder by
 /// default. The device library is a fixed value too ([deviceLibrary]; an empty folder library
-/// with no folders by default), shown on the tab [lobbyView] names.
+/// with no folders by default), shown on the tab [lobbyView] names. [deviceLanguages] is what
+/// the phone or PC is set to (the language pickers list those right after the chosen ones).
 List<Override> screenOverrides({
   List<LobbyCard> library = const [],
   Settings settings = const Settings(),
@@ -469,6 +532,7 @@ List<Override> screenOverrides({
   List<String> libraryFolders = const [],
   List<String> librarySuggestions = const [],
   LobbyView lobbyView = const LobbyView(),
+  List<String> deviceLanguages = const ['en-US'],
   List<Override> extra = const [],
 }) {
   FlutterSecureStorage.setMockInitialValues({});
@@ -483,6 +547,7 @@ List<Override> screenOverrides({
     databaseProvider.overrideWithValue(db),
     libraryProvider.overrideWith((ref) => Stream.value(library)),
     settingsProvider.overrideWith(() => FakeSettings(settings)),
+    deviceLanguagesProvider.overrideWithValue(deviceLanguages),
     thumbnailDirProvider.overrideWith((ref) async => thumbs),
     librarySourceProvider.overrideWithValue(device.source),
     deviceLibraryProvider.overrideWith(() => FakeDeviceLibrary(device)),
@@ -560,7 +625,18 @@ Future<void> shoot(
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
-  if (thumbnails != null) await _precacheFrames(tester, thumbnails);
+  if (thumbnails != null) {
+    await _precacheFrames(tester, thumbnails);
+    // Decoded now, so the files have done their work: a run of every screenshot would
+    // otherwise leave hundreds of megabytes of them in the temp folder.
+    addTearDown(() {
+      try {
+        thumbnails.deleteSync(recursive: true);
+      } on FileSystemException {
+        // Still open somewhere, or already gone: the system clears its temp folder itself.
+      }
+    });
+  }
   debugDefaultTargetPlatformOverride = platform;
   // flutter_test paints every BoxShadow as a hard-edged solid shape, so each floating panel
   // (a menu, a pill, a sheet) grew a dark "ghost" a few pixels below it. Real shadows for the
