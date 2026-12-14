@@ -807,7 +807,16 @@ class PlayerEngine {
 
   Future<void> _readDrops() async {
     final st = player.state;
-    final steady = st.playing && !st.buffering && st.rate == 1.0 && !_jumped;
+    // Unseen (the screen off, another app in front, the window minimised) the sound may
+    // play on, but what happens to the frames says nothing about speed.
+    final life = SchedulerBinding.instance.lifecycleState;
+    final steady = frameDropReadingCounts(
+      playing: st.playing,
+      buffering: st.buffering,
+      rate: st.rate,
+      jumped: _jumped,
+      seen: life != AppLifecycleState.paused && life != AppLifecycleState.hidden,
+    );
     _jumped = false;
     final quality = _quality;
     final count = steady ? int.tryParse(await property('frame-drop-count') ?? '') : null;

@@ -176,4 +176,42 @@ void main() {
       ]);
     });
   });
+
+  group('what "Screenshot" says', () {
+    test('where the picture went', () {
+      expect(
+        screenshotSentence(saved: true, inGallery: true, folder: '/data/x'),
+        'Screenshot saved to Pictures/Marquee in your Gallery.',
+      );
+      expect(
+        screenshotSentence(saved: true, inGallery: false, folder: r'C:\Users\a\Pictures\Marquee'),
+        r'Screenshot saved to C:\Users\a\Pictures\Marquee',
+      );
+    });
+
+    test('that a subtitle line on screen is not in it', () {
+      expect(
+        screenshotSentence(saved: true, inGallery: true, folder: '/data/x', subtitleLeftOut: true),
+        'Screenshot saved to Pictures/Marquee in your Gallery, without the subtitles.',
+      );
+      expect(
+        screenshotSentence(saved: true, inGallery: false, folder: '/p', subtitleLeftOut: true),
+        'Screenshot saved to /p, without the subtitles.',
+      );
+    });
+
+    test('that it could not be saved, whatever else is true', () {
+      for (final leftOut in [false, true]) {
+        expect(
+          screenshotSentence(
+            saved: false,
+            inGallery: false,
+            folder: '/p',
+            subtitleLeftOut: leftOut,
+          ),
+          "Couldn't save the screenshot.",
+        );
+      }
+    });
+  });
 }

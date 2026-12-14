@@ -1,14 +1,20 @@
 // The subtitles Flutter draws on Android (system_subtitles.dart): what the engine's cue says
 // is what is drawn (italic and bold runs, a line for the top of the picture), the outline is
 // a stroke and not a glow, the line is placed on the picture and steps clear of the controls,
-// and it stays in the picture's room while the subtitle panel is open.
+// and it stays in the picture's room while the subtitle panel is open. And the line is still
+// there in Android's picture-in-picture window, where the picture is all that is left of the
+// player: mpv does not draw these subtitles, so nobody else would.
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:marquee/engine/models/models.dart';
+import 'package:marquee/engine/playback.dart' show PictureFit;
 import 'package:marquee/engine/sub_text.dart';
+import 'package:marquee/platform/files.dart' show OpenedFile;
 import 'package:marquee/player/engine.dart' show PlaybackState;
+import 'package:marquee/state/session.dart';
 import 'package:marquee/ui/auditorium/controls/system_subtitles.dart';
+import 'package:marquee/ui/auditorium/layers.dart';
 import 'package:marquee/ui/booth/picture_inset.dart';
 
 import '../screens/harness.dart';
@@ -23,6 +29,65 @@ const _withTop = SubtitleCue([
   SubtitleLine([SubtitleRun('VIENNA, 1949')], top: true),
   SubtitleLine([SubtitleRun('I never knew the old Vienna.')]),
 ]);
+
+/// The player as the picture layer needs it: told how large and how cropped the picture is,
+/// it does nothing about either.
+class _PictureEngine extends FakePlayerEngine {
+  _PictureEngine({super.playback, super.cue});
+
+  @override
+  Future<void> setOutputSize(int width, int height) async {}
+
+  @override
+  Future<void> setSubtitleCrop(double percent) async {}
+}
+
+/// Android's picture-in-picture window for a 16:9 film on a phone.
+const _pipWindow = Size(240, 135);
+
+/// What the player screen builds while the film is in that window.
+Future<void> _mountPip(WidgetTester t, {required bool drawSubtitles}) async {
+  t.view.physicalSize = _pipWindow;
+  t.view.devicePixelRatio = 1;
+  addTearDown(t.view.reset);
+  final engine = _PictureEngine(
+    playback: const PlaybackState(width: 1920, height: 1080),
+    cue: _withTop,
+  );
+  final film = FilmSession(
+    file: const OpenedFile(
+      locator: kFakeFilmPath,
+      displayName: 'The.Third.Man.1949.1080p.BluRay.x264.mkv',
+      sizeBytes: 1524713318,
+    ),
+    engine: engine,
+    threading: const ThreadingState(phase: LeaderPhase.done),
+    started: true,
+  );
+  await t.pumpWidget(
+    ProviderScope(
+      overrides: screenOverrides(
+        extra: [
+          sessionProvider.overrideWith(() => RecordingSession(film)),
+          filmPictureProvider.overrideWithValue(
+            (engine, {required fit, required aspectRatio, required fill}) =>
+                ColoredBox(color: fill),
+          ),
+        ],
+      ),
+      child: roomFor(
+        PipPicture(
+          engine: engine,
+          fit: PictureFit.fit,
+          settings: const Settings(),
+          drawSubtitles: drawSubtitles,
+        ),
+      ),
+    ),
+  );
+  await t.pump();
+  await t.pump(const Duration(milliseconds: 300));
+}
 
 /// Every span drawn for [text], the nested ones included.
 List<TextSpan> _spans(WidgetTester t) {
@@ -283,6 +348,47 @@ void main() {
     await t.pump();
     await t.pump(const Duration(milliseconds: 300));
     expect(t.getRect(_words('old Vienna')).center.dx, closeTo(320, 0.5));
+    await _close(t);
+  });
+
+  test('in a room that is small all over the floor is lower, and still a size to read', () {
+    expect(subtitleSizeFor(_pipWindow, 1), kSubtitleMinSize);
+    expect(
+      subtitleSizeFor(_pipWindow, 1, minSize: kSubtitleSmallRoomMinSize),
+      kSubtitleSmallRoomMinSize,
+    );
+    expect(kSubtitleSmallRoomMinSize, lessThan(kSubtitleMinSize));
+    expect(kSubtitleSmallRoomMinSize, greaterThanOrEqualTo(10));
+    // A window the viewer has pulled larger is sized like any other room.
+    expect(
+      subtitleSizeFor(const Size(480, 270), 1, minSize: kSubtitleSmallRoomMinSize),
+      closeTo(270 * 0.052, 0.001),
+    );
+  });
+
+  testWidgets('in the picture-in-picture window the line is drawn too, sized for it', (t) async {
+    await _mountPip(t, drawSubtitles: true);
+    expect(find.byType(PictureLayer), findsOneWidget);
+    expect(find.textContaining('old Vienna', findRichText: true), findsWidgets);
+    expect(find.textContaining('VIENNA', findRichText: true), findsWidgets);
+    final fill = t.widget<Text>(find.byType(Text).last).style!;
+    expect(fill.fontSize, kSubtitleSmallRoomMinSize);
+    // On the picture, inside the window, with the small room's margin each side.
+    final speech = t.getRect(_words('old Vienna'));
+    final sign = t.getRect(_words('VIENNA'));
+    expect(speech.bottom, closeTo(135 - 135 * 0.05, 0.5));
+    expect(sign.top, closeTo(135 * 0.06, 0.5));
+    expect(speech.left, greaterThanOrEqualTo(kSubtitleSmallRoomSideMargin));
+    expect(speech.right, lessThanOrEqualTo(240 - kSubtitleSmallRoomSideMargin));
+    expect(speech.center.dx, closeTo(120, 0.5));
+    await _close(t);
+  });
+
+  testWidgets('where mpv draws the subtitles itself, the window is the picture alone', (t) async {
+    await _mountPip(t, drawSubtitles: false);
+    expect(find.byType(PictureLayer), findsOneWidget);
+    expect(find.byType(SystemFontSubtitles), findsNothing);
+    expect(find.byType(RichText), findsNothing);
     await _close(t);
   });
 

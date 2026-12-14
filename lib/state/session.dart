@@ -18,6 +18,7 @@ import '../engine/hash.dart';
 import '../engine/models/models.dart';
 import '../engine/picture.dart';
 import '../engine/playback.dart';
+import '../engine/scrub_hold.dart';
 import '../engine/sentences.dart';
 import '../engine/threading.dart';
 import '../platform/audio_focus.dart';
@@ -121,8 +122,16 @@ class SessionNotifier extends Notifier<FilmSession?> {
   /// list, in its own order, until the film is closed or something outside it is opened.
   List<String> _queue = const [];
 
-  /// Whether the film was playing when a scrub began (null: no scrub in progress).
-  bool? _scrubWasPlaying;
+  /// The pause that lasts as long as a scrub, and whether the film plays on after it.
+  final _scrub = ScrubHold();
+
+  /// The viewer chose this film's subtitles themselves (a track, off, a file of their own)
+  /// since it opened: see [leaderCue]. A search they then start by hand is a new choice.
+  bool _choseByHand = false;
+
+  /// Hardware decoding as this film was last told from here (null: as it was opened), so
+  /// the switch in the player and the one in Settings never tell it the same thing twice.
+  bool? _hwdecTold;
 
   /// This film was opened again without hardware decoding to see whether that plays.
   bool _softwareTrial = false;
@@ -183,6 +192,23 @@ class SessionNotifier extends Notifier<FilmSession?> {
       final engine = state?.engine;
       if (engine != null && _loaded) unawaited(_applyAudioFx(engine));
     });
+    // Picture quality chosen in Settings (one tap from the player, where the film waits):
+    // the open film changes with it, and may say once more that it had to step down.
+    ref.listen(settingsValueProvider.select((s) => s.pictureQuality), (_, quality) {
+      final engine = state?.engine;
+      if (engine == null || engine.isDisposed) return;
+      _qualitySaid = false;
+      unawaited(engine.applyPictureQuality(quality));
+    });
+    // Hardware decoding likewise. The switch in the player has told the film already
+    // ([setHardwareDecoding]); the one in Settings only saves the setting.
+    ref.listen(settingsValueProvider.select((s) => s.hwdec != 'no'), (_, on) {
+      final engine = state?.engine;
+      if (engine == null || engine.isDisposed || _hwdecTold == on) return;
+      _hwdecTold = on;
+      _softwareTrial = false;
+      unawaited(engine.setHwdec(on));
+    });
     ref.listen(settingsValueProvider.select((s) => (s.repeat, s.autoplayNext)), (_, _) {
       final engine = state?.engine;
       if (engine != null) unawaited(_applyLoop(engine));
@@ -204,9 +230,16 @@ class SessionNotifier extends Notifier<FilmSession?> {
       }
     });
     // A key added or a sign-in completed while the search waits for exactly that: try again.
+    // Nobody asked for this retry: when the viewer has chosen the film's subtitles by hand
+    // meanwhile, that choice stays armed against it (what is found is kept for the menu).
     void retryIfWaitingFor(Set<ThreadingFailure> failures) {
       final ev = state?.threading.event;
-      if (ev is Stalled && failures.contains(ev.failure)) unawaited(retrySubtitles());
+      if (ev is! Stalled || !failures.contains(ev.failure)) return;
+      if (_choseByHand) {
+        unawaited(_machine?.retry().then<void>((_) {}, onError: (Object _) {}));
+      } else {
+        unawaited(retrySubtitles());
+      }
     }
 
     ref.listen(osKeyProvider, (_, has) {
@@ -416,7 +449,10 @@ class SessionNotifier extends Notifier<FilmSession?> {
       _beganAt = null;
       _saidResume = null;
       _saidRate = null;
-      _scrubWasPlaying = null;
+      _scrub.reset();
+      _landing = null;
+      _choseByHand = false;
+      _hwdecTold = null;
       _softwareTrial = software && settings.hwdec != 'no';
       _qualitySaid = false;
       _loaded = false;
@@ -930,7 +966,7 @@ class SessionNotifier extends Notifier<FilmSession?> {
     _playingSub = engine.player.stream.playing.listen((playing) {
       // The pause that lasts as long as a scrub is not the film stopping: other apps' music
       // must not start up for it.
-      if (!playing && (_scrubWasPlaying ?? false)) return;
+      if (!playing && _scrub.resumes) return;
       if (_isCurrent(engine)) unawaited(_focus.setPlaying(playing));
     });
     // The engine stepped the picture quality down because frames were being dropped: said
@@ -1078,6 +1114,7 @@ class SessionNotifier extends Notifier<FilmSession?> {
       started: cur.started,
       attachedOnce: _attachedOnce,
       unheard: _searchUnheard,
+      choseByHand: _choseByHand,
     );
     if (cue.heard) _searchUnheard = false;
     if (t.phase == LeaderPhase.searching || t.phase == LeaderPhase.downloading) {
@@ -1305,8 +1342,14 @@ class SessionNotifier extends Notifier<FilmSession?> {
   /// The viewer chose the film's subtitles by hand. A result of the film's own search that
   /// lands afterwards is kept (the subtitle menu offers it) but no longer switched on over
   /// that choice, and the folder's "off" no longer applies to this film.
+  ///
+  /// Also before the film has started (a subtitle file dropped on the window while the film
+  /// is still being looked up): [_choseByHand] holds from any moment. And the film's own
+  /// search has nothing left to announce: not what it found, not that it found nothing.
   void _subtitleChosenByHand() {
     _folderSubtitlesOff = false;
+    _choseByHand = true;
+    _searchUnheard = false;
     if (state?.started ?? false) _attachedOnce = true;
   }
 
@@ -1391,9 +1434,17 @@ class SessionNotifier extends Notifier<FilmSession?> {
 
   /// The PiP window was closed, or the app went to the background without one: pause, so
   /// nothing plays unseen. Resume is the user's call.
+  ///
+  /// Also what a call or unplugged headphones do ([AudioFocus]). A film held by a scrub is
+  /// paused already: there this only makes sure the scrub does not end in playing.
   void pauseUnseen() {
     final engine = state?.engine;
-    if (engine == null || engine.isDisposed || !engine.player.state.playing) return;
+    if (engine == null || engine.isDisposed) return;
+    final held = _pausedOnPurpose();
+    if (!engine.player.state.playing) {
+      if (held) unawaited(_saveResume());
+      return;
+    }
     unawaited(engine.pause());
     unawaited(_saveResume());
   }
@@ -1401,15 +1452,27 @@ class SessionNotifier extends Notifier<FilmSession?> {
   /// A print picked by hand is a new choice: a remembered "off" or embedded track gives way.
   Future<void> pick(ScoredCandidate c) async {
     _attachedOnce = false;
+    _choseByHand = false;
     _searchUnheard = false;
     _folderSubtitlesOff = false;
     _remember(_prefs.copyWith(clearSubtitle: true));
     _rememberSubtitleLanguage(c.candidate.language);
-    await _machine?.pick(c);
+    final machine = _machine;
+    final engine = state?.engine;
+    if (machine == null || engine == null) return;
+    await machine.pick(c);
+    // The download did not happen (no downloads left, offline, …). The subtitle sheet shows
+    // why; picked from the player's menu, with the sheet shut, nothing else would.
+    final after = machine.state;
+    final ev = after.event;
+    if (ev is! Stalled || !identical(after.picked, c) || !identical(_machine, machine)) return;
+    if (ref.read(boothOpenProvider) || !(state?.started ?? false)) return;
+    _sayStall(engine, ev);
   }
 
   Future<void> findAnother(String query) async {
     _attachedOnce = false;
+    _choseByHand = false;
     _searchUnheard = false;
     _folderSubtitlesOff = false;
     _remember(_prefs.copyWith(clearSubtitle: true));
@@ -1434,18 +1497,21 @@ class SessionNotifier extends Notifier<FilmSession?> {
   /// each one re-arms the attach (like [pick] and [findAnother]).
   Future<void> retrySubtitles() async {
     _attachedOnce = false;
+    _choseByHand = false;
     _searchUnheard = false;
     await _machine?.retry();
   }
 
   Future<void> searchByFilename() async {
     _attachedOnce = false;
+    _choseByHand = false;
     _searchUnheard = false;
     await _machine?.filenameSearch();
   }
 
   Future<void> searchSubdl() async {
     _attachedOnce = false;
+    _choseByHand = false;
     _searchUnheard = false;
     await _machine?.subdlSearch();
   }
@@ -1472,7 +1538,9 @@ class SessionNotifier extends Notifier<FilmSession?> {
   Future<void> toggleLoop() async {
     final cur = state;
     if (cur == null) return;
-    final pos = cur.engine.player.state.position;
+    // The place the clock shows: after a jump that is where the film is going, which mpv's
+    // own position only says once it has landed.
+    final pos = cur.engine.snapshot.position;
     final notice = ref.read(noticeProvider.notifier);
     if (cur.loopA == null) {
       state = cur.copyWith(loopA: pos);
@@ -1515,13 +1583,21 @@ class SessionNotifier extends Notifier<FilmSession?> {
   /// the film pauses for as long as it is held, so the pictures it passes are seen and not
   /// heard. A stream is left alone: every jump would be a new request, so it is sought once,
   /// on release ([scrubEnd]).
+  ///
+  /// A film taken hold of at its end is being looked at again: "Up next" stops counting. The
+  /// picture follows the hand by seeks that do not take back "the film has ended" (only the
+  /// one on release does), so the countdown would otherwise run out under the finger.
   void scrubStart() {
     final cur = state;
     if (cur == null || cur.file.isRemote || cur.engine.isDisposed) return;
-    if (_scrubWasPlaying != null) return; // already held
-    final playing = cur.engine.player.state.playing;
-    _scrubWasPlaying = playing;
-    if (playing) unawaited(cur.engine.pause());
+    cancelUpNext();
+    if (_scrub.active) return; // already held
+    // Taken hold of again before the last scrub's film had landed and played on: that play
+    // is this scrub's to make now, when it ends.
+    final landing = identical(_landing, cur.engine);
+    if (landing) _landing = null;
+    final playing = landing || cur.engine.player.state.playing;
+    if (_scrub.begin(playing: playing)) unawaited(cur.engine.pause());
   }
 
   /// The hand moved to [to]: the picture follows it, by keyframe (the engine keeps to a few
@@ -1529,19 +1605,39 @@ class SessionNotifier extends Notifier<FilmSession?> {
   void scrub(Duration to) {
     final cur = state;
     if (cur == null || cur.file.isRemote || cur.engine.isDisposed) return;
-    if (_scrubWasPlaying == null) scrubStart();
+    if (!_scrub.active) scrubStart();
+    cancelUpNext();
     unawaited(cur.engine.scrubTo(to));
   }
 
   /// The hand let go at [to]: the film lands there exactly, and plays on if it was playing
-  /// when the scrub began.
+  /// when the scrub began and nothing paused it on purpose since ([_pausedOnPurpose]): not
+  /// while the hand held it, and not while it was on its way to [to] either.
   Future<void> scrubEnd(Duration to) async {
     final engine = state?.engine;
-    final wasPlaying = _scrubWasPlaying ?? false;
-    _scrubWasPlaying = null;
+    final wasPlaying = _scrub.end();
     if (engine == null || engine.isDisposed) return;
+    if (wasPlaying) _landing = engine;
     await engine.seekTo(to);
-    if (wasPlaying && _isCurrent(engine)) await engine.play();
+    final play = identical(_landing, engine);
+    if (play) _landing = null;
+    if (play && _isCurrent(engine)) await engine.play();
+  }
+
+  /// The film a finished scrub is still landing, and will play on when it has.
+  PlayerEngine? _landing;
+
+  /// The film is being paused on purpose (headphones unplugged, a call, the sleep timer, the
+  /// app going unseen). A scrub has it paused already, so the pause itself does nothing: what
+  /// has to change is the scrub's end, which must not play the film again. True when a scrub
+  /// (held, or landing) was told so: the film is then as good as paused, whatever
+  /// `playing` says, and other apps may have the sound.
+  bool _pausedOnPurpose() {
+    final landing = _landing != null;
+    _landing = null;
+    if (!_scrub.pausedOnPurpose() && !landing) return false;
+    unawaited(_focus.setPlaying(false));
+    return true;
   }
 
   // ───────────────────────────── hardware decoding ─────────────────────────────
@@ -1551,6 +1647,7 @@ class SessionNotifier extends Notifier<FilmSession?> {
   Future<void> setHardwareDecoding(bool on) async {
     final engine = state?.engine;
     _softwareTrial = false;
+    _hwdecTold = on;
     if (engine != null && !engine.isDisposed) await engine.setHwdec(on);
     await _editSettings((s) => s.copyWith(hwdec: on ? 'auto-safe' : 'no'));
   }
@@ -1577,6 +1674,7 @@ class SessionNotifier extends Notifier<FilmSession?> {
       final engine = cur.engine;
       _sleepTimer = Timer(after, () {
         if (!_isCurrent(engine)) return;
+        _pausedOnPurpose(); // a scrub in progress must not play the film again as it ends
         unawaited(engine.pause());
         state = state?.copyWith(sleep: SleepTimer.off);
         ref.read(noticeProvider.notifier).show('Sleep timer: paused. Good night.');
@@ -1587,11 +1685,16 @@ class SessionNotifier extends Notifier<FilmSession?> {
         .show(t == SleepTimer.off ? 'Sleep timer off' : 'Sleep timer: ${t.label.toLowerCase()}');
   }
 
-  /// The frame as you see it (subtitles included), to Pictures\Marquee.
+  /// The frame as you see it, to Pictures\Marquee, with the subtitles mpv draws. A line that
+  /// Flutter draws (Android: every plain text subtitle) is not in the frame mpv saves. Having
+  /// mpv draw it for that one frame would mean switching its own drawing on under the line
+  /// on screen, in the film's size and in a font that has no letters for some scripts, so
+  /// the picture is saved without it and the notice says so.
   Future<void> screenshot() async {
     final cur = state;
     if (cur == null) return;
     final pos = cur.engine.player.state.position;
+    final leftOut = cur.engine.drawsSubtitlesInFlutter && !cur.engine.subtitleCue.isEmpty;
     final stem = p
         .basenameWithoutExtension(cur.file.displayName)
         .replaceAll(RegExp(r'[<>:"/\\|?*]'), '_');
@@ -1608,14 +1711,17 @@ class SessionNotifier extends Notifier<FilmSession?> {
       ref
           .read(noticeProvider.notifier)
           .show(
-            !ok
-                ? "Couldn't save the screenshot."
-                : inGallery
-                ? 'Screenshot saved to Pictures/Marquee in your Gallery.'
-                : 'Screenshot saved to ${dir.path}',
+            screenshotSentence(
+              saved: ok,
+              inGallery: inGallery,
+              folder: dir.path,
+              subtitleLeftOut: leftOut,
+            ),
           );
     } on Object {
-      ref.read(noticeProvider.notifier).show("Couldn't save the screenshot.");
+      ref
+          .read(noticeProvider.notifier)
+          .show(screenshotSentence(saved: false, inGallery: false, folder: ''));
     }
   }
 
@@ -1754,7 +1860,8 @@ class SessionNotifier extends Notifier<FilmSession?> {
     _dropPreview();
     _machine?.dispose();
     _machine = null;
-    _scrubWasPlaying = null;
+    _scrub.reset();
+    _landing = null;
     if (toLobby) _queue = const []; // the list goes with the film
     if (cur == null) return;
     // Read everything from the player BEFORE the room changes; write it after.

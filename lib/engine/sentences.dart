@@ -46,6 +46,25 @@ String subtitlesAddedSentence(String? language) {
   return '${languageName(code)} subtitles added.';
 }
 
+/// What "Screenshot" says when it is done. [folder] is where the file went when it is not in
+/// the phone's Gallery ([inGallery]). [subtitleLeftOut]: a subtitle line was on screen that
+/// the picture could not include (Android draws plain text subtitles itself, over the film,
+/// and the frame mpv saves is the film alone), which is said rather than left to be found.
+String screenshotSentence({
+  required bool saved,
+  required bool inGallery,
+  required String folder,
+  bool subtitleLeftOut = false,
+}) {
+  if (!saved) return "Couldn't save the screenshot.";
+  final where = inGallery ? 'Pictures/Marquee in your Gallery' : folder;
+  return subtitleLeftOut
+      ? 'Screenshot saved to $where, without the subtitles.'
+      : inGallery
+      ? 'Screenshot saved to $where.'
+      : 'Screenshot saved to $where';
+}
+
 String sentenceFor(ThreadingFailure f, {int? retryAfterSeconds}) => switch (f) {
   ThreadingFailure.fileTooSmall => '',
   ThreadingFailure.offline => "You're offline, so the video plays without new subtitles.",

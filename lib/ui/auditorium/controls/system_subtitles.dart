@@ -36,6 +36,15 @@ Color _tintOf(SubtitleTint tint) {
 /// held upright, the picture beside the subtitle panel) would otherwise get a 12 px line.
 const double kSubtitleMinSize = 15;
 
+/// The floor in a room that is small all over (Android's picture-in-picture window, a
+/// quarter of a phone's width): [kSubtitleMinSize] there is a line three words long, and two
+/// lines of it are half the picture. Small, and still letters.
+const double kSubtitleSmallRoomMinSize = 10;
+
+/// The room each side of the text, and what is left of it in such a small room.
+const double kSubtitleSideMargin = Tokens.space6;
+const double kSubtitleSmallRoomSideMargin = Tokens.space2;
+
 /// The outline's stroke, as a share of the text's size. Half of it lies outside the letter.
 const double kSubtitleOutline = 0.12;
 
@@ -88,6 +97,9 @@ class SubtitleCueView extends StatelessWidget {
   /// text in proportion to its frame.
   final double minSize;
 
+  /// The room kept free each side of the text.
+  final double sideMargin;
+
   const SubtitleCueView({
     super.key,
     required this.cue,
@@ -99,6 +111,7 @@ class SubtitleCueView extends StatelessWidget {
     this.filmAspect,
     this.bottomBar = kSubtitleBottomBar,
     this.minSize = kSubtitleMinSize,
+    this.sideMargin = kSubtitleSideMargin,
   });
 
   /// As [settings] say.
@@ -110,6 +123,7 @@ class SubtitleCueView extends StatelessWidget {
     this.filmAspect,
     this.bottomBar = kSubtitleBottomBar,
     this.minSize = kSubtitleMinSize,
+    this.sideMargin = kSubtitleSideMargin,
   }) : scale = settings.subtitleScale,
        look = settings.subtitleLook,
        placement = settings.subtitlePlacement,
@@ -205,7 +219,7 @@ class SubtitleCueView extends StatelessWidget {
           top = math.max(top, _kTopBar);
           if (bottomBar > 0) bottom = math.max(bottom, bottomBar + size);
         }
-        const sides = EdgeInsets.symmetric(horizontal: Tokens.space6);
+        final sides = EdgeInsets.symmetric(horizontal: sideMargin);
         return IgnorePointer(
           child: Stack(
             fit: StackFit.expand,
@@ -238,11 +252,18 @@ class SystemFontSubtitles extends StatefulWidget {
 
   /// Lift the text while the transport bar is showing, so it never sits under the controls.
   final bool lifted;
+
+  /// See [SubtitleCueView.minSize] and [SubtitleCueView.sideMargin]: the full-screen player
+  /// leaves both alone, the picture-in-picture window asks for the small room's.
+  final double minSize;
+  final double sideMargin;
   const SystemFontSubtitles({
     super.key,
     required this.engine,
     required this.settings,
     this.lifted = false,
+    this.minSize = kSubtitleMinSize,
+    this.sideMargin = kSubtitleSideMargin,
   });
 
   @override
@@ -311,6 +332,8 @@ class _SystemFontSubtitlesState extends State<SystemFontSubtitles> {
                 cue: cue,
                 lifted: widget.lifted,
                 filmAspect: aspect,
+                minSize: widget.minSize,
+                sideMargin: widget.sideMargin,
                 // A room that ends above the foot of the screen is that much clear of the bar.
                 bottomBar: math.max(kSubtitleBottomBar - math.max(inset.bottom, givenBottom), 0),
               ),

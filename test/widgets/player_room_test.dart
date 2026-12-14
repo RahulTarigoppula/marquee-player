@@ -16,7 +16,9 @@ import 'package:marquee/state/session.dart';
 import 'package:marquee/ui/auditorium/auditorium_screen.dart';
 import 'package:marquee/ui/auditorium/controls/widgets.dart';
 import 'package:marquee/ui/auditorium/layers.dart';
+import 'package:marquee/ui/booth/picture_inset.dart';
 import 'package:marquee/ui/components/film_gate.dart';
+import 'package:marquee/ui/components/sync_rule.dart';
 import 'package:media_kit/media_kit.dart' show SubtitleTrack;
 
 import '../screens/harness.dart';
@@ -84,6 +86,9 @@ class _Session extends SessionNotifier {
 
   @override
   Future<void> selectSubtitle(String id) async => calls.add('selectSubtitle $id');
+
+  @override
+  Future<void> setDelay(int ms) async => calls.add('setDelay $ms');
 
   @override
   void scrubStart() => calls.add('scrubStart');
@@ -303,6 +308,40 @@ void main() {
     expect(shown(), closeTo(1800, 30));
     await t.pump(const Duration(milliseconds: 200));
     expect(shown(), 600);
+    await _close(t);
+  });
+
+  testWidgets('a tap with the subtitle timing rule open puts the rule away, not the controls', (
+    t,
+  ) async {
+    final (_, session) = await _open(t, desktop: false);
+    // K: the subtitles one step later, and the rule opens to show it.
+    await t.sendKeyEvent(LogicalKeyboardKey.keyK);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 300));
+    expect(session.calls.single, startsWith('setDelay '));
+    expect(find.byType(SyncRule), findsOneWidget);
+    // Left alone, the controls stay for as long as the rule is open.
+    await t.pump(const Duration(seconds: 4));
+    expect(_controlsShown(t), isTrue);
+    expect(find.byType(SyncRule), findsOneWidget);
+
+    // The picture, above the rule and below the top bar. The rule takes room under the
+    // picture while it is mounted: it must never be left there behind hidden controls.
+    const picture = Offset(800, 86);
+    await t.tapAt(picture);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 500));
+    expect(find.byType(SyncRule), findsNothing);
+    expect(_controlsShown(t), isTrue);
+    final room = ProviderScope.containerOf(t.element(find.byType(AuditoriumScreen)));
+    expect(room.read(pictureInsetProvider), EdgeInsets.zero);
+
+    // The next tap is the usual one: the controls go.
+    await t.tapAt(picture);
+    await t.pump();
+    expect(_controlsShown(t), isFalse);
+    expect(find.byType(SyncRule), findsNothing);
     await _close(t);
   });
 

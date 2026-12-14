@@ -57,6 +57,20 @@ const int kFrameDropLimit = 12;
 /// …over this many readings in a row (two gaps of [kFrameDropEvery]: ten seconds).
 const int kFrameDropReadings = 3;
 
+/// Whether a reading of mpv's `frame-drop-count` says anything about this device's speed.
+/// Not while the film is paused or filling its buffer, not at any speed but 1×, not right
+/// after a jump (frames skipped on the way to it), and not while nobody can see the picture
+/// ([seen] false: the screen is off or another app is in front, with the sound playing on).
+/// Frames nobody is shown may be dropped wholesale, and a viewer who was only listening
+/// must not come back to a lowered picture.
+bool frameDropReadingCounts({
+  required bool playing,
+  required bool buffering,
+  required double rate,
+  required bool jumped,
+  required bool seen,
+}) => playing && !buffering && rate == 1.0 && !jumped && seen;
+
 /// The safety net that lets Balanced be the default: feed it mpv's `frame-drop-count` every
 /// [kFrameDropEvery]; it says when the device has shown that it cannot keep up.
 class FrameDropWatch {

@@ -315,8 +315,17 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
     });
   }
 
+  /// A tap on the picture while the controls show. With the subtitle timing rule open it
+  /// puts the rule away first, as it would a menu: the rule is part of the controls and
+  /// holds room under the picture for as long as it is mounted, so controls hidden from
+  /// around it left the film pushed up over an empty band.
   void _hideControls() {
     _idle?.cancel();
+    if (_syncOpen) {
+      setState(() => _syncOpen = false);
+      _armIdle();
+      return;
+    }
     if (_playing && _menu == null) {
       setState(() {
         _controls = false;
@@ -1327,7 +1336,12 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
     if (session == null) return const SizedBox.shrink();
     final engine = session.engine;
     if (ref.watch(pipProvider)) {
-      return PictureLayer(engine: engine, fit: session.fit, transparent: false);
+      return PipPicture(
+        engine: engine,
+        fit: session.fit,
+        settings: settings,
+        drawSubtitles: Platform.isAndroid,
+      );
     }
     // One rule decides the end of a film (repeat, "play the next one", the sleep timer), and
     // the session runs the countdown to the next one (it must also run in picture in picture

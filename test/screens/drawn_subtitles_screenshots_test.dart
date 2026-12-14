@@ -127,6 +127,32 @@ void main() {
     });
   }
 
+  // Android's picture-in-picture window: the line as the player draws it there (the small
+  // room's floor and margin), on a picture a quarter of the phone's width.
+  testWidgets('drawn subtitles, the picture-in-picture window', (t) async {
+    final picture = await fakeFilmPicture(t, scene: FilmScene.office);
+    await shoot(
+      t,
+      'subtitles_drawn_two_lines_pip',
+      Stack(
+        fit: StackFit.expand,
+        children: [
+          picture,
+          SubtitleCueView.of(
+            const Settings(),
+            cue: kFakeCue,
+            filmAspect: 16 / 9,
+            minSize: kSubtitleSmallRoomMinSize,
+            sideMargin: kSubtitleSmallRoomSideMargin,
+          ),
+        ],
+      ),
+      size: const Size(240, 135),
+      platform: TargetPlatform.android,
+      overrides: screenOverrides(),
+    );
+  });
+
   // A phone held upright: the line is in the film, not at the foot of the screen.
   testWidgets('drawn subtitles, a phone held upright', (t) async {
     final picture = await fakeFilmPicture(t, scene: FilmScene.valley);

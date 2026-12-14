@@ -26,6 +26,7 @@ import '../components/kit.dart';
 import '../components/primitives.dart';
 import '../components/sync_rule.dart';
 import 'controls/controls_bar.dart';
+import 'controls/system_subtitles.dart';
 import 'controls/widgets.dart';
 
 /// Draws the film: [fit] and [aspectRatio] as media_kit's `Video` takes them, [fill] behind
@@ -61,6 +62,43 @@ Widget _videoPicture(
   // is the app shell's decision alone (lib/app.dart).
   pauseUponEnteringBackgroundMode: false,
 );
+
+/// The film in Android's picture-in-picture window: the picture and none of the room, except
+/// the subtitles Flutter draws ([drawSubtitles]: on Android, always). mpv's own drawing is
+/// switched off for every plain text subtitle there (see system_subtitles.dart), so a window
+/// with the picture alone would be a film without its subtitles. They are sized for a room
+/// this small, and nothing lifts them: the window has no controls of ours.
+class PipPicture extends StatelessWidget {
+  final PlayerEngine engine;
+  final PictureFit fit;
+  final Settings settings;
+  final bool drawSubtitles;
+  const PipPicture({
+    super.key,
+    required this.engine,
+    required this.fit,
+    required this.settings,
+    required this.drawSubtitles,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final picture = PictureLayer(engine: engine, fit: fit, transparent: false);
+    if (!drawSubtitles) return picture;
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        picture,
+        SystemFontSubtitles(
+          engine: engine,
+          settings: settings,
+          minSize: kSubtitleSmallRoomMinSize,
+          sideMargin: kSubtitleSmallRoomSideMargin,
+        ),
+      ],
+    );
+  }
+}
 
 /// The picture alone. Rebuilt when the fit, the room's size or the film's own size changes,
 /// never by a clock tick. Rotation, zoom and the levels are mpv's work (see

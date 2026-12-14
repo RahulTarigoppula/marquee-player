@@ -359,8 +359,11 @@ class ThreadingMachine {
 
   Future<void> _download(int gen, ScoredCandidate pick, {bool isRetry = false}) async {
     if (_state.quota.state == TicketState.exhausted) {
-      // Refuse to spend a ticket we do not have: NO request is made.
-      _emit(_state.copyWith(picked: pick));
+      // Refuse to spend a ticket we do not have: NO request is made. It is still a download
+      // that stalled, and reported as one: a search that had already ended (`done`, where
+      // the rows a viewer taps are still listed) cannot stall, so the tap said nothing, and
+      // reporting `done` a second time made the film attach its old subtitle again.
+      _enter(LeaderPhase.downloading, from: _state.copyWith(picked: pick));
       _stall(ThreadingFailure.quotaExhausted);
       return;
     }
@@ -495,13 +498,23 @@ class LeaderCue {
 /// [started]: the film has been told to play. [attachedOnce]: a result of this search has
 /// already been attached (or the viewer chose something else meanwhile). [unheard]: the
 /// film's own, automatic search has not reported yet.
+///
+/// [choseByHand]: the viewer has chosen this film's subtitles themselves since it opened (a
+/// track, off, a file of their own), at any moment, also before the film started. What the
+/// search then finds is kept (the subtitle menu offers it) but never switched on over that
+/// choice, and neither it nor a search that found nothing is announced: the viewer has what
+/// they asked for. The film still starts, and the matter is still settled.
 LeaderCue leaderCue(
   ThreadingState t, {
   required bool started,
   required bool attachedOnce,
   required bool unheard,
+  bool choseByHand = false,
 }) {
   if (t.phase == LeaderPhase.done) {
+    if (choseByHand && !attachedOnce) {
+      return LeaderCue(begin: !started, attach: const NoSubtitle(), heard: true);
+    }
     final attach = attachedOnce ? null : t.attached;
     return LeaderCue(
       begin: !started,
@@ -516,9 +529,14 @@ LeaderCue leaderCue(
     // Nothing was found, but nothing was refused either: an embedded track mpv picked by
     // itself (a wanted language, or the file's own default) stays on.
     if (!started) {
-      return LeaderCue(begin: true, attach: const NoSubtitle(), stall: ev, heard: true);
+      return LeaderCue(
+        begin: true,
+        attach: const NoSubtitle(),
+        stall: choseByHand ? null : ev,
+        heard: true,
+      );
     }
-    return unheard ? LeaderCue(stall: ev, heard: true) : LeaderCue.nothing;
+    return unheard && !choseByHand ? LeaderCue(stall: ev, heard: true) : LeaderCue.nothing;
   }
   final online =
       t.phase == LeaderPhase.searching ||

@@ -202,6 +202,47 @@ void main() {
     });
   });
 
+  group('a reading of the dropped frames', () {
+    bool counts({
+      bool playing = true,
+      bool buffering = false,
+      double rate = 1,
+      bool jumped = false,
+      bool seen = true,
+    }) => frameDropReadingCounts(
+      playing: playing,
+      buffering: buffering,
+      rate: rate,
+      jumped: jumped,
+      seen: seen,
+    );
+
+    test('counts for a film playing at 1× on a screen someone can see', () {
+      expect(counts(), isTrue);
+    });
+
+    test('means nothing paused, buffering, at another speed or right after a jump', () {
+      expect(counts(playing: false), isFalse);
+      expect(counts(buffering: true), isFalse);
+      expect(counts(rate: 1.5), isFalse);
+      expect(counts(rate: 0.5), isFalse);
+      expect(counts(jumped: true), isFalse);
+    });
+
+    test('means nothing while the film plays unseen, so the watch starts again', () {
+      expect(counts(seen: false), isFalse);
+      // Ten seconds of frames nobody was shown do not lower the picture.
+      final watch = FrameDropWatch();
+      for (final count in [0, 400, 800]) {
+        expect(watch.add(counts(seen: false) ? count : null), isFalse);
+      }
+      // Seen again: the frames dropped meanwhile are not held against the device.
+      expect(watch.add(800), isFalse);
+      expect(watch.add(803), isFalse);
+      expect(watch.add(806), isFalse);
+    });
+  });
+
   test('every level but the lowest has a step down', () {
     expect(PictureQuality.best.lower, PictureQuality.balanced);
     expect(PictureQuality.balanced.lower, PictureQuality.fast);
