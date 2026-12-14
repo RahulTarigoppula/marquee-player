@@ -934,3 +934,11 @@ names the behaviour that was only ever reasoned about, never observed.
 | 18 | Android | Background play ON: lock the phone mid-film, come back after a minute | The picture is there again, in step with the sound (never black) |
 | 19 | Windows | Install 2.2 over 2.1 with a history; look in Documents and in `%APPDATA%\com.rahul\marquee` | History, resume points and settings intact; `marquee.sqlite` gone from Documents |
 | 20 | Windows | Minimise near the end of an episode with "play the next one" on | The next episode starts while minimised |
+| 21 | Both (2.3) | Open a film never opened before, online | The picture is up at once; "… subtitles added." follows within a second or two; no countdown |
+| 22 | Both (2.3) | Tap ±10 s five times quickly; hold an arrow key; drag the seek bar slowly | A new picture on each step, no freeze, lands exactly; the picture follows the drag; no snap-back |
+| 23 | Android (2.3) | Play a 480p or 720p film with a downloaded SRT; open Subtitles options; enter PiP; take a screenshot | Subtitle as sharp as the app's own text, stays visible beside / above the panel and in PiP |
+| 24 | Android 120 Hz phone (2.3) | Play a 24 fps film with a slow pan; Settings → Playback → "Match the screen to the video" off, then on | Smoother pan with it on; no flicker beyond one blink at the start |
+| 25 | Both (2.3) | A 10-bit HEVC film with a dark gradient; Picture quality Fast, then Balanced, then Best | Bands in Fast, smooth in Balanced; no dropped frames, or one "Picture quality lowered" notice |
+| 26 | Both (2.3) | Tap a card on Home | Its picture grows into the film; the film's first frame replaces it without a black gap |
+| 27 | Both (2.3) | Watch episode 1 at 1.5× with Japanese audio, then open episode 2 of the same folder | 1.5× ("Playing at 1.5×." · Normal speed) and Japanese again |
+| 28 | Both (2.3) | Finish an episode, close the app, open it | Home's hero offers the next episode; one tap plays it |

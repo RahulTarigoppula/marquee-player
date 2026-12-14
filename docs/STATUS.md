@@ -178,3 +178,41 @@ Still open (found by the reviews, not done):
 - **The picture on Android has never been seen by CI.** Every emulator screenshot shows the
   controls over a black picture. The video output code is unchanged since 1.1, which played on
   the owner's phone; that, not a test, is the evidence.
+
+## 9. Pass 6: v2.3 (2026-12, branch `release/v2.3.0`, not on `main`)
+
+The owner's verdict on 2.2 was "good, not great", with a target of twice as good in speed,
+visual experience and usability. Three read-only reviews produced 37 GitHub issues (#22–#58,
+milestone v2.3.0); nine implementers built them in two waves on disjoint files; an adversarial
+review of the finished branch found one major and eight minor defects, fixed before close.
+
+Branches (each a prefix of the next): `improve/playback-core`, `improve/library-engine`,
+`improve/shell-and-settings`, `improve/home-and-library`, `improve/player`, then
+`release/v2.3.0`. Pull request #59 carries the release branch; nothing is merged.
+
+| Field | What changed | Verified by |
+|---|---|---|
+| Speed | the film starts when the LOCAL lookup answers (not the network); leading-edge state and optimistic seeks; keyframe-first jumps and live scrubbing; parallel subtitle searches; thumbnails four at a time; rooms cut; no closing JPEG before the next film | unit tests with fake ports and fake time; **timing marks read from the emulator's logcat: tap → play 46–56 ms warm, first picture ≈ 85 ms, Home back ≈ 30 ms; CI fails above 400 ms** |
+| Visual | picture-led Home hero; the card-to-picture flight; a lit seek bar; `Appear` entrances and exits; picture-quality profiles with a frame-drop step-down; Flutter-drawn subtitles on Android; refresh-rate matching; 640 px frames, mosaics, caption buttons, day theme | 260 screenshots over picture-like fake frames, read after each run; real-Android screenshots from the emulator; mpv properties asserted on the Windows runner |
+| Usability | carried speed / fit / languages per folder; next episode on Home; found subtitles in the menu; the subtitle panel beside the picture; library filters, kept scroll place, mark watched, hide folder; more Windows keys and a queue; Settings from the player; 39 languages; large text and screen readers | widget tests (about 890), screenshots at 130 % and 200 % text |
+
+New deviations:
+
+| # | Plan said | Built | Why |
+|---|---|---|---|
+| D26 | "the subtitles are there before the first frame" (the leader holds the film) | the film waits only for what is on the device; an online subtitle joins a second later | measured: the engine needs about 60 ms, the network 0.3–0.7 s per request and two or three requests in a row |
+| D27 | libass draws every subtitle | on Android, plain-text subtitles are drawn by Flutter at screen resolution | media_kit ties the surface to the film's size, so libass text was stretched with a 480p or 720p picture |
+| D28 | the 56 px film strip is the seek bar | a 6 px lit line that opens to the strip under the hand | the strip was the heaviest object on the picture |
+| D29 | the sign is Home's hero | the film's own picture is; the sign keeps the empty state | nobody saw a picture on the screen people open most |
+
+Still open after 2.3:
+- **#46** drawing at screen resolution on Windows: written, off (`PlayerEngine.screenSizeOutput`).
+  It crashed media_kit's native resize on the CI runner.
+- #32's multi-select and delete; #44's "waking the disk" screen; #26's opt-in "same for this
+  folder" download.
+- Decoding the picture while only sound is wanted; Windows SMTC; casting; SMB / DLNA.
+- **Nothing here has been seen on a real phone or a PC with a GPU.** The emulator draws the
+  interface and proves state and timing; it still cannot draw the film's picture. Picture
+  quality, the refresh-rate switch, keyframe scrubbing and the motion all need the device
+  checklist in TESTING §17 (rows 21 on).
+
