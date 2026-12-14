@@ -2,14 +2,17 @@
 // "Open link" dialog. Kept apart from the layout so the screen reads as a room, not as plumbing.
 // (The menus, a card's among them, are in library_actions.dart.)
 import 'dart:async';
+import 'dart:io' show File;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../engine/episode.dart';
 import '../../engine/models/media.dart';
 import '../../platform/files.dart';
 import '../../state/library.dart';
 import '../../state/notice.dart';
+import '../../state/open_flight.dart';
 import '../../state/providers.dart';
 import '../../state/session.dart';
 import '../../state/thumbnails.dart';
@@ -21,8 +24,21 @@ import '../components/primitives.dart';
 /// How long a removed card can be brought back before it really leaves the library.
 const Duration kUndoWindow = Duration(seconds: 6);
 
-/// A card's display title: the identified title, or the cleaned file name.
-String cardTitle(LobbyCard c) => c.title ?? cleanFileName(c.displayName);
+/// A card's display title: the identified title, or the cleaned file name, with the episode
+/// the file says it is ("Severance S02E03"), so two episodes of one show can be told apart.
+String cardTitle(LobbyCard c) => withEpisodeTag(cardShowTitle(c), c.displayName);
+
+/// The title alone, without the episode: Home's main picture sets it large and says the
+/// episode in the small line above it.
+String cardShowTitle(LobbyCard c) => c.title ?? cleanFileName(c.displayName);
+
+/// [title] without [tag] at its end (`Severance S02E04` gives `Severance`); unchanged when the
+/// tag is not there or is all there is.
+String withoutEpisodeTag(String title, String? tag) {
+  if (tag == null || !title.toUpperCase().endsWith(tag)) return title;
+  final cut = title.substring(0, title.length - tag.length).trimRight();
+  return cut.isEmpty ? title : cut;
+}
 
 String cleanFileName(String name) {
   final dot = name.lastIndexOf('.');
@@ -132,11 +148,10 @@ Future<void> openCard(WidgetRef ref, LobbyCard card, {bool fromStart = false}) a
   final notice = ref.read(noticeProvider.notifier);
   final pending = ref.read(pendingRemovalsProvider.notifier);
   final library = ref.read(deviceLibraryProvider.notifier);
+  final remote = remoteSchemes.any((s) => card.locator.toLowerCase().startsWith('$s://'));
   OpenedFile? f;
   try {
-    f = remoteSchemes.any((s) => card.locator.toLowerCase().startsWith('$s://'))
-        ? openedFromUrl(card.locator)
-        : await fileFromPath(card.locator);
+    f = remote ? openedFromUrl(card.locator) : await fileFromPath(card.locator);
   } on Object {
     f = null;
   }
@@ -155,8 +170,63 @@ Future<void> openCard(WidgetRef ref, LobbyCard card, {bool fromStart = false}) a
       // It resumes instead: the "Start over" notice is still one tap away.
     }
   }
-  await session.open(f);
+  // The file was looked at a moment ago ([fileFromPath]): the session need not look again.
+  await session.open(f, verified: !remote);
 }
+
+/// The picture's place on screen, for the opening flight: the global rectangle of whatever
+/// [key] is on. Null when it is not laid out (scrolled away, or not built yet).
+Rect? globalRectOf(GlobalKey key) {
+  final box = key.currentContext?.findRenderObject();
+  if (box is! RenderBox || !box.attached || !box.hasSize) return null;
+  return box.localToGlobal(Offset.zero) & box.size;
+}
+
+/// Announces the opening flight just before a film is opened from Home's main picture or a
+/// card: the picture at [from] travels to where the film will be drawn. Without a [frame] or a
+/// rectangle nothing flies, and the film opens as it does from the keyboard.
+void startOpenFlight(WidgetRef ref, {required Rect? from, required File? frame, double? aspect}) {
+  ref
+      .read(openFlightProvider.notifier)
+      .start(
+        from: from ?? Rect.zero,
+        frame: from == null ? null : frame,
+        aspect: aspect == null || !aspect.isFinite || aspect <= 0 ? 16 / 9 : aspect,
+      );
+}
+
+/// The shape (width / height) of the film behind [locator], when the device library has
+/// measured it; null otherwise (the flight then takes 16:9).
+double? filmAspect(WidgetRef ref, String locator) {
+  final key = historyKey(locator);
+  for (final i in ref.read(deviceLibraryProvider).value?.items ?? const <LibraryItem>[]) {
+    if (historyKey(i.locator) != key) continue;
+    final w = i.width, h = i.height;
+    return w == null || h == null || w <= 0 || h <= 0 ? null : w / h;
+  }
+  return null;
+}
+
+/// Ctrl+F was pressed on Home: the Library tab is coming to the front and its search field
+/// should take the keyboard once it exists. The Library takes the request ([take]) when its
+/// field is on screen; nothing else reads it.
+class SearchFocusRequest extends Notifier<bool> {
+  @override
+  bool build() => false;
+
+  void ask() => state = true;
+
+  /// True once per request. Never from inside a build.
+  bool take() {
+    if (!state) return false;
+    state = false;
+    return true;
+  }
+}
+
+final searchFocusRequestProvider = NotifierProvider<SearchFocusRequest, bool>(
+  SearchFocusRequest.new,
+);
 
 /// Asks for a video link and opens it.
 Future<void> openUrl(BuildContext context, WidgetRef ref) async {

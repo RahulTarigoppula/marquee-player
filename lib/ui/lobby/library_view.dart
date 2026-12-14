@@ -1,6 +1,10 @@
-// The Lobby's Library tab: every video on the device. A search field, the sort order, folders
-// (which open into their videos) or all videos at once; a grid where there is room, a list on a
-// portrait phone. Lists are lazy: a library of thousands builds only what is on screen.
+// The Lobby's Library tab: every video on the device. A search field, "Sort and show" (the
+// order, and everything / not watched yet / started / new), folders (which open into their
+// videos) or all videos at once; a grid where there is room, a list on a portrait phone. Lists
+// are lazy: a library of thousands builds only what is on screen.
+//
+// The tab keeps its place. The Lobby leaves the tree while a film plays, so where each list
+// was scrolled to is held outside it ([lobbyStorageProvider]) and found again on the way back.
 //
 // What is not there yet is said in one plain sentence with the next step beside it: allow
 // videos (Android), add a folder (Windows), or open a file the old way.
@@ -29,6 +33,36 @@ const double kLibraryListBelow = 600;
 /// Below this height the screen is a phone on its side: the Lobby closes up its header, and
 /// nothing stays pinned over the little that is left.
 const double kShortBelow = 520;
+
+/// Where the Lobby's lists were scrolled to. It outlives the Lobby, which is taken out of the
+/// tree while a film plays (and while Settings is open): coming back finds every list where
+/// it was left. The Library keeps one offset per place under its own names (see
+/// `_LibraryPaneState`); Home may wrap its scroll view in a `PageStorage` with this bucket and
+/// give it a `PageStorageKey`.
+final lobbyStorageProvider = Provider<PageStorageBucket>((ref) => PageStorageBucket());
+
+/// Asks the Library's search field to take the keyboard: Ctrl+F on Home switches to the
+/// Library tab and calls [bump]. The number only counts the requests; the Library answers each
+/// one once, when its field is on screen.
+class LibrarySearchFocus extends Notifier<int> {
+  int _answered = 0;
+
+  @override
+  int build() => 0;
+
+  void bump() => state++;
+
+  /// True once per request. Never from inside a build.
+  bool take() {
+    if (_answered == state) return false;
+    _answered = state;
+    return true;
+  }
+}
+
+final librarySearchFocusProvider = NotifierProvider<LibrarySearchFocus, int>(
+  LibrarySearchFocus.new,
+);
 
 /// Opens Marquee's page in the phone's settings (the way back from a refused permission), with
 /// the route in words when the page will not open. Coming back to the app re-reads the
@@ -76,13 +110,26 @@ class _LibraryPaneState extends ConsumerState<LibraryPane> {
   // lazy field in dispose, where `ref` may no longer be used.
   late final TextEditingController _search;
   final _searchFocus = FocusNode(debugLabel: 'library search');
-  final _scroll = ScrollController();
+  late final ScrollController _scroll;
+
+  /// Where every list of this tab was left ([lobbyStorageProvider]), and the name of the one
+  /// showing now. Names, not a `PageStorageKey` on the scroll view: a key that changes with the
+  /// search text would build the search field anew under the cursor at every letter.
+  late final PageStorageBucket _places;
+  late String _place;
 
   @override
   void initState() {
     super.initState();
     _search = TextEditingController(text: ref.read(libraryBrowseProvider).query);
+    _places = ref.read(lobbyStorageProvider);
+    _place = _placeNow();
+    // The list opens where it was left: the offset is in place before the first layout.
+    _scroll = ScrollController(initialScrollOffset: _leftAt(_place) ?? 0, keepScrollOffset: false)
+      ..addListener(_remember);
     HardwareKeyboard.instance.addHandler(_keys);
+    // Asked for from Home (Ctrl+F there) just before this tab was built.
+    WidgetsBinding.instance.addPostFrameCallback((_) => _answerSearchRequest());
   }
 
   @override
@@ -92,6 +139,79 @@ class _LibraryPaneState extends ConsumerState<LibraryPane> {
     _searchFocus.dispose();
     _scroll.dispose();
     super.dispose();
+  }
+
+  /// One name per list: the tab, folders or all videos, the open folder, the search and the
+  /// filter. Each keeps its own offset.
+  static String placeName(LibraryBrowse browse, {required bool allVideos}) => [
+    'library',
+    if (browse.folder != null) 'in' else if (allVideos) 'all' else 'folders',
+    browse.folder ?? '',
+    browse.query.trim(),
+    browse.filter.name,
+  ].join('|');
+
+  String _placeNow() => placeName(
+    ref.read(libraryBrowseProvider),
+    allVideos: ref.read(lobbyViewProvider).value?.allVideos ?? false,
+  );
+
+  double? _leftAt(String place) {
+    final at = _places.readState(context, identifier: place);
+    return at is double ? at : null;
+  }
+
+  void _remember() {
+    if (_scroll.hasClients) _places.writeState(context, _scroll.offset, identifier: _place);
+  }
+
+  /// Another list is showing (a folder opened or closed, the search or the filter changed):
+  /// it starts where it was left, or at the top when it is new. Called from provider
+  /// listeners, never from a build.
+  void _placeChanged() {
+    final place = _placeNow();
+    if (place == _place) return;
+    _place = place;
+    if (!_scroll.hasClients) return;
+    final to = _leftAt(place) ?? 0;
+    _scroll.jumpTo(to);
+    if (to <= 0) return;
+    // The new list is laid out in the coming frame; only then is it known how far it goes.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _place != place || !_scroll.hasClients) return;
+      final position = _scroll.position;
+      final within = to.clamp(position.minScrollExtent, position.maxScrollExtent);
+      if (position.pixels != within) _scroll.jumpTo(within);
+    });
+  }
+
+  /// Opens a folder at its top, wherever it was left the last time.
+  void _openFolder(String path) {
+    final browse = ref.read(libraryBrowseProvider);
+    final inside = LibraryBrowse(folder: path, filter: browse.filter);
+    _places.writeState(
+      context,
+      null,
+      identifier: placeName(
+        inside,
+        allVideos: ref.read(lobbyViewProvider).value?.allVideos ?? false,
+      ),
+    );
+    ref.read(libraryBrowseProvider.notifier).openFolder(path);
+  }
+
+  void _focusSearch() {
+    if (_scroll.hasClients) _scroll.jumpTo(0);
+    _searchFocus.requestFocus();
+    _search.selection = TextSelection(baseOffset: 0, extentOffset: _search.text.length);
+  }
+
+  /// Ctrl+F on Home: the request waits in a provider until this tab can answer it.
+  void _answerSearchRequest() {
+    if (!mounted) return;
+    final asked = ref.read(librarySearchFocusProvider.notifier).take();
+    final askedFromHome = ref.read(searchFocusRequestProvider.notifier).take();
+    if (asked || askedFromHome) _focusSearch();
   }
 
   /// F5 looks again, Ctrl+F goes to the search field, Esc steps back out of a search or a
@@ -106,9 +226,7 @@ class _LibraryPaneState extends ConsumerState<LibraryPane> {
       return true;
     }
     if (key == LogicalKeyboardKey.keyF && HardwareKeyboard.instance.isControlPressed) {
-      if (_scroll.hasClients) _scroll.jumpTo(0);
-      _searchFocus.requestFocus();
-      _search.selection = TextSelection(baseOffset: 0, extentOffset: _search.text.length);
+      _focusSearch();
       return true;
     }
     if (key == LogicalKeyboardKey.escape) {
@@ -139,13 +257,29 @@ class _LibraryPaneState extends ConsumerState<LibraryPane> {
     );
   }
 
+  /// "Sort and show": the order, and under it which videos show.
   Future<void> _sortMenu(Offset at) async {
-    final current = ref.read(settingsValueProvider).librarySort;
-    final choice = await showHouseMenu<LibrarySort>(context, at, [
-      for (final s in LibrarySort.values)
-        MenuChoice(s, 'arrow-up-down', s.label, checked: s == current),
+    final sort = ref.read(settingsValueProvider).librarySort;
+    final filter = ref.read(libraryBrowseProvider).filter;
+    final choice = await showHouseMenuGroups<Object>(context, at, [
+      MenuGroup(title: 'Sort by', [
+        for (final s in LibrarySort.values)
+          MenuChoice<Object>(s, 'arrow-up-down', s.label, checked: s == sort),
+      ]),
+      MenuGroup(title: 'Show', [
+        for (final f in LibraryFilter.values)
+          MenuChoice<Object>(f, 'list', f.label, checked: f == filter),
+      ]),
     ]);
-    if (choice != null && mounted) setLibrarySort(ref, choice);
+    if (!mounted) return;
+    switch (choice) {
+      case final LibrarySort s:
+        setLibrarySort(ref, s);
+      case final LibraryFilter f:
+        ref.read(libraryBrowseProvider.notifier).setFilter(f);
+      default:
+        break;
+    }
   }
 
   @override
@@ -155,9 +289,21 @@ class _LibraryPaneState extends ConsumerState<LibraryPane> {
     final listing = ref.watch(libraryListingProvider);
     final allVideos = ref.watch(lobbyViewProvider.select((v) => v.value?.allVideos ?? false));
     final sort = ref.watch(settingsValueProvider.select((s) => s.librarySort));
+    final filter = ref.watch(libraryBrowseProvider.select((b) => b.filter));
     // Back (or Esc) clears the search from outside the field: keep the field in step.
     ref.listen(libraryBrowseProvider.select((b) => b.query), (_, q) {
       if (_search.text != q) _search.text = q;
+    });
+    // Each list has its own place.
+    ref.listen(libraryBrowseProvider, (_, _) => _placeChanged());
+    ref.listen(lobbyViewProvider.select((v) => v.value?.allVideos ?? false), (_, _) {
+      _placeChanged();
+    });
+    // Ctrl+F on Home, for the case where this tab was already there.
+    ref.listen(librarySearchFocusProvider, (_, _) => _answerSearchRequest());
+    ref.listen(searchFocusRequestProvider, (_, asked) {
+      // Taking the request changes it: not from inside its own notification.
+      if (asked) scheduleMicrotask(_answerSearchRequest);
     });
     final size = MediaQuery.sizeOf(context);
     final list = size.width < kLibraryListBelow;
@@ -169,9 +315,12 @@ class _LibraryPaneState extends ConsumerState<LibraryPane> {
     if (library == null) {
       // The cache is being read: the bare room for a moment, never "empty".
     } else if (onDevice && library.access == VideoAccess.denied) {
-      slivers.add(_fill(_PermissionNote(asked: library.asked)));
+      slivers.add(_fill(_PermissionNote(asked: !library.canAsk)));
     } else if (library.items.isEmpty) {
       slivers.add(_fill(_EmptyNote(library: library, onRefresh: _refresh)));
+    } else if (listing.total == 0 && listing.hiddenFolders > 0) {
+      // There are videos; every folder that has any was put away.
+      slivers.add(_fill(_AllHiddenNote(folders: listing.hiddenFolders)));
     } else {
       final toolbar = _Toolbar(
         search: _search,
@@ -181,7 +330,8 @@ class _LibraryPaneState extends ConsumerState<LibraryPane> {
         margin: margin,
         allVideos: allVideos,
         sort: sort,
-        total: listing.total,
+        filter: filter,
+        countText: listing.countText,
         desktop: !onDevice,
         onQuery: browse.setQuery,
         onAllVideos: (all) {
@@ -237,7 +387,22 @@ class _LibraryPaneState extends ConsumerState<LibraryPane> {
         );
       }
 
-      if (listing.showsFolders) {
+      if (listing.showsFolders && listing.folders.isEmpty) {
+        // A filter that no folder has anything for.
+        slivers.add(
+          SliverPadding(
+            padding: EdgeInsets.symmetric(horizontal: margin, vertical: Tokens.space6),
+            sliver: SliverToBoxAdapter(
+              child: _NoMatch(
+                query: '',
+                filter: listing.filter,
+                onClear: () {},
+                onShowAll: () => browse.setFilter(LibraryFilter.all),
+              ),
+            ),
+          ),
+        );
+      } else if (listing.showsFolders) {
         slivers.add(
           _tiles(
             count: listing.folders.length,
@@ -248,10 +413,7 @@ class _LibraryPaneState extends ConsumerState<LibraryPane> {
                 key: ValueKey('folder-${f.path}'),
                 folder: f,
                 list: list,
-                onOpen: () {
-                  browse.openFolder(f.path);
-                  if (_scroll.hasClients) _scroll.jumpTo(0);
-                },
+                onOpen: () => _openFolder(f.path),
               );
             },
           ),
@@ -263,10 +425,12 @@ class _LibraryPaneState extends ConsumerState<LibraryPane> {
             sliver: SliverToBoxAdapter(
               child: _NoMatch(
                 query: listing.query,
+                filter: listing.filter,
                 onClear: () {
                   _search.clear();
                   browse.setQuery('');
                 },
+                onShowAll: () => browse.setFilter(LibraryFilter.all),
               ),
             ),
           ),
@@ -414,7 +578,12 @@ class _Toolbar extends StatelessWidget {
   final double margin;
   final bool allVideos;
   final LibrarySort sort;
-  final int total;
+
+  /// Which videos show; anything but everything lights the "Sort and show" mark.
+  final LibraryFilter filter;
+
+  /// `14 videos`, or `8 of 14 · not watched yet` under a filter.
+  final String countText;
 
   /// A folder library (Windows): a refresh button and "Add folder" (a phone pulls to refresh).
   final bool desktop;
@@ -431,7 +600,8 @@ class _Toolbar extends StatelessWidget {
     required this.margin,
     required this.allVideos,
     required this.sort,
-    required this.total,
+    required this.filter,
+    required this.countText,
     required this.desktop,
     required this.onQuery,
     required this.onAllVideos,
@@ -460,11 +630,15 @@ class _Toolbar extends StatelessWidget {
         Segment(true, 'All videos', icon: 'film'),
       ],
     );
+    final filtered = filter != LibraryFilter.all;
     final sortMark = Builder(
       builder: (context) => IconMark(
         key: const ValueKey('library-sort'),
-        icon: 'arrow-up-down',
-        label: 'Sort: ${sort.label}',
+        icon: 'sliders-horizontal',
+        label: filtered
+            ? 'Sort and show: ${sort.label}, ${filter.said}'
+            : 'Sort and show: ${sort.label}',
+        active: filtered,
         onTap: () {
           final box = context.findRenderObject()! as RenderBox;
           onSort(box.localToGlobal(box.size.bottomLeft(Offset.zero)));
@@ -509,16 +683,28 @@ class _Toolbar extends StatelessWidget {
             height: _row,
             child: Row(
               children: [
-                views,
+                // With large text the switch is drawn smaller rather than pushed off the row.
+                if (isLargeText(context))
+                  Flexible(
+                    flex: 3,
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: views,
+                    ),
+                  )
+                else
+                  views,
                 const SizedBox(width: Tokens.space3),
                 Expanded(
                   child: Text(
-                    total == 1 ? '1 video' : '$total videos',
+                    countText,
+                    key: const ValueKey('library-count'),
                     maxLines: 1,
                     softWrap: false,
                     overflow: TextOverflow.fade,
                     textAlign: TextAlign.end,
-                    style: Txt.mono(Tokens.textXs, p.inkFaint),
+                    style: Txt.mono(Tokens.textXs, filtered ? p.accent : p.inkFaint),
                   ),
                 ),
                 const SizedBox(width: Tokens.space2),
@@ -552,10 +738,11 @@ class _Toolbar extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(right: Tokens.space2),
                 child: Text(
-                  '${total == 1 ? '1 video' : '$total videos'} · ${sort.label}',
+                  '$countText · ${sort.label}',
+                  key: const ValueKey('library-count'),
                   maxLines: 1,
                   softWrap: false,
-                  style: Txt.mono(Tokens.textXs, p.inkFaint),
+                  style: Txt.mono(Tokens.textXs, filtered ? p.accent : p.inkFaint),
                 ),
               ),
             sortMark,
@@ -690,31 +877,67 @@ class _FolderHeading extends StatelessWidget {
           ),
         ),
         const SizedBox(width: Tokens.space3),
-        Text(folderMeta(folder), style: Txt.mono(Tokens.textXs, p.inkFaint)),
+        // Gives way before the name does (large text, a narrow phone).
+        Flexible(
+          child: Text(
+            folderMeta(folder),
+            maxLines: 1,
+            softWrap: false,
+            overflow: TextOverflow.fade,
+            style: Txt.mono(Tokens.textXs, p.inkFaint),
+          ),
+        ),
       ],
     );
   }
 }
 
+/// Nothing to list where there are videos: the search found none, or the filter left none.
 class _NoMatch extends StatelessWidget {
   final String query;
+  final LibraryFilter filter;
   final VoidCallback onClear;
-  const _NoMatch({required this.query, required this.onClear});
+  final VoidCallback onShowAll;
+  const _NoMatch({
+    required this.query,
+    required this.filter,
+    required this.onClear,
+    required this.onShowAll,
+  });
 
   @override
   Widget build(BuildContext context) {
     final p = House.paletteOf(context);
+    final String said;
+    if (query.isNotEmpty) {
+      said = switch (filter) {
+        LibraryFilter.all => 'No video matches “$query”.',
+        _ => 'No video that is ${filter.said} matches “$query”.',
+      };
+    } else {
+      said = switch (filter) {
+        LibraryFilter.all => 'Nothing here yet.',
+        LibraryFilter.unwatched => 'Everything here is watched.',
+        LibraryFilter.started => 'Nothing here is part-way through.',
+        LibraryFilter.fresh => 'Nothing new here this week.',
+      };
+    }
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
-          query.isEmpty ? 'Nothing here yet.' : 'No video matches “$query”.',
-          textAlign: TextAlign.center,
-          style: Txt.body(Tokens.textBase, p.inkMuted),
-        ),
+        Text(said, textAlign: TextAlign.center, style: Txt.body(Tokens.textBase, p.inkMuted)),
         if (query.isNotEmpty) ...[
           const SizedBox(height: Tokens.space2),
           TextAction('Clear the search', primary: true, onTap: onClear),
+        ],
+        if (filter != LibraryFilter.all) ...[
+          const SizedBox(height: Tokens.space2),
+          TextAction(
+            key: const ValueKey('library-show-all'),
+            'Show everything',
+            primary: query.isEmpty,
+            onTap: onShowAll,
+          ),
         ],
       ],
     );
@@ -793,7 +1016,8 @@ class _PermissionNote extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    void ask() => unawaited(ref.read(deviceLibraryProvider.notifier).requestAccess());
+    // The same one tap as Home's "Show my videos": this tab stays in front, Android asks.
+    void ask() => unawaited(ref.read(deviceLibraryProvider.notifier).showMyVideos());
     if (!asked) {
       return _Note(
         icon: 'library',
@@ -839,6 +1063,30 @@ class _PermissionNote extends ConsumerWidget {
       ],
     );
   }
+}
+
+/// There are videos, and every folder that holds any was hidden: say where they went.
+class _AllHiddenNote extends ConsumerWidget {
+  final int folders;
+  const _AllHiddenNote({required this.folders});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) => _Note(
+    icon: 'folder',
+    title: folders == 1
+        ? 'The one folder with videos is hidden.'
+        : 'All $folders folders with videos are hidden.',
+    body: 'Settings › Library lists hidden folders, with Show again beside each.',
+    actions: [
+      HouseButton(
+        key: const ValueKey('library-hidden-settings'),
+        label: 'Open Settings',
+        icon: 'settings-2',
+        kind: ButtonKind.primary,
+        onPressed: () => ref.read(roomProvider.notifier).go(Room.ticketOffice),
+      ),
+    ],
+  );
 }
 
 /// Allowed to look, and nothing there (yet).
