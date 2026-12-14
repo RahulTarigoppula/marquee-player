@@ -6,7 +6,7 @@ tags are `vX.Y.Z` and each one produces a GitHub Release (see `.github/workflows
 ## [2.3.0] - 2026-12-14
 
 Three reviews of 2.2 (speed, visual experience, usability) became 37 issues (#22–#58). This
-release is the work on them. Not on `main` until the owner says so.
+release is the work on them.
 
 ### Speed
 - **The film starts at once.** It no longer waits for the subtitle search: it plays as soon as
