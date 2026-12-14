@@ -13,16 +13,23 @@
 // layers.dart, the menus in menu_panel.dart, the pure widgets in controls/.
 //
 // Touch (phones), all on ONE gesture detector, so the arena has one answer for every touch:
-//   tap            controls on / off (after the double-tap window, so a double tap is not both)
+//   tap            controls on / off, at once (a second tap takes that back: see below)
 //   tap tap (tap)  left third back, right third forward, one step per tap after the first;
 //                  the middle plays / pauses
 //   hold           2x while held
 //   one finger     up / down on the left 40 %: brightness; on the right 40 %: volume;
-//                  sideways anywhere but the screen edges: scrub, ONE seek when it lifts
+//                  sideways anywhere but the screen edges: scrub, the picture following the
+//                  finger and landing exactly when it lifts
 //   two fingers    spread: Fill (crop); pinch: Fit
 // Drags and pinches share Flutter's scale recogniser (a detector cannot have both a pan and a
 // scale): a one-finger "scale" is the drag. A finger added or lifted mid-gesture ends it and
 // the rest of that touch does nothing, so a pinch never turns into a seek.
+//
+// A tap acts on the way up, not 300 ms later when it is certain no second one follows. If a
+// second one does follow, the first is taken back before the double tap acts: the controls go
+// back to how they were. A mouse click is different, because its single action can be heard
+// (pause, then play again): it waits 200 ms for a second click, and one that comes later
+// still, inside the double-click time, takes the pause back.
 //
 // None of that can be seen, so the first film on a phone opens with a picture of it
 // (`GestureGuide`, remembered by the `gestureHintSeen` setting) and More › Touch gestures
@@ -40,7 +47,7 @@ import 'package:path/path.dart' as p;
 import 'package:screen_brightness/screen_brightness.dart';
 
 import '../../engine/bias_light.dart';
-import '../../engine/models/settings.dart';
+import '../../engine/models/models.dart';
 import '../../engine/playback.dart';
 import '../../engine/sync_rule.dart';
 import '../../platform/pip.dart';
@@ -50,8 +57,11 @@ import '../../state/library.dart';
 import '../../state/notice.dart';
 import '../../state/providers.dart';
 import '../../state/session.dart';
+import '../../theme/house.dart';
 import '../../theme/tokens.dart';
 import '../booth/booth_sheet.dart';
+import '../booth/picture_inset.dart';
+import '../components/appear.dart';
 import '../components/room.dart';
 import '../threading/threading_overlay.dart';
 import 'controls/controls_bar.dart';
@@ -70,8 +80,47 @@ const _kTapStreak = Duration(milliseconds: 600);
 /// The "Unlock" pill stays this long after a tap on a locked screen.
 const _kUnlockShown = Duration(seconds: 3);
 
+/// A mouse click waits this long for a second one before it plays or pauses (see the top of
+/// the file).
+const Duration kClickWait = Duration(milliseconds: 200);
+
+/// The fade that holds the controls: 1 while they show, 0 while they are away (the tests look
+/// here to tell which).
+const kAuditoriumControlsKey = ValueKey<String>('auditorium-controls');
+
+/// The double-tap wash and its running total stay this long after the last tap.
+const _kWashShown = Duration(milliseconds: 900);
+
+/// PageUp goes to the start of the chapter the film is in, unless it is within this many
+/// seconds of it: then to the chapter before (so two presses in a row go back two).
+const double kChapterRestartAfter = 3;
+
+/// Where PageDown ([forward]) or PageUp takes a film that is at [atSeconds]: the next
+/// chapter's start, or the start of this one (of the one before, when this one has only just
+/// begun). Null when there is nowhere to go: no chapters, or forward from the last one.
+Chapter? chapterStep(List<Chapter> chapters, double atSeconds, {required bool forward}) {
+  if (chapters.isEmpty) return null;
+  final sorted = [...chapters]..sort((a, b) => a.startSeconds.compareTo(b.startSeconds));
+  if (forward) {
+    for (final c in sorted) {
+      if (c.startSeconds > atSeconds + 0.5) return c;
+    }
+    return null;
+  }
+  var current = -1;
+  for (var i = 0; i < sorted.length; i++) {
+    if (sorted[i].startSeconds <= atSeconds) current = i;
+  }
+  if (current < 0) return null;
+  final justBegun = atSeconds - sorted[current].startSeconds <= kChapterRestartAfter;
+  return sorted[justBegun && current > 0 ? current - 1 : current];
+}
+
 class AuditoriumScreen extends ConsumerStatefulWidget {
-  const AuditoriumScreen({super.key});
+  /// Mouse and keyboard (true) or touch (false). Null, as the app has it: what the platform
+  /// is. A widget test says which, because it always runs on a desktop.
+  final bool? desktop;
+  const AuditoriumScreen({super.key, this.desktop});
 
   @override
   ConsumerState<AuditoriumScreen> createState() => _AuditoriumScreenState();
@@ -102,6 +151,38 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
   // Readouts follow the finger, so they are their own small rebuilds, never the screen's.
   final _readout = ValueNotifier<({String icon, String text, double? level})?>(null);
   final _swipe = ValueNotifier<({double target, double delta})?>(null);
+  final _wash = ValueNotifier<({bool forward, int total, int serial})?>(null);
+  Timer? _washTimer;
+  int _washSerial = 0;
+
+  /// A screen reader or a switch is driving the phone: the controls never hide by themselves.
+  bool _accessible = false;
+
+  /// The controls are leaving because a double tap took its first tap back: quickly, so they
+  /// are a flicker and not a slow fade across the seek the viewer asked for.
+  bool _quickHide = false;
+
+  // The first tap of a run acted at once. What it changed, for a second tap to put back:
+  // the controls (touch), or the pause (mouse, once [kClickWait] is over).
+  bool? _controlsBeforeTap;
+  bool _clickActed = false;
+
+  /// The controls were brought up by a tap less than a double tap ago: they take no touches
+  /// yet, or the second tap of a double tap would land on whatever button appeared under it
+  /// ("Back to Home" is in the left third).
+  bool _tapGuard = false;
+
+  // A scrub (the seek bar dragged, or a swipe across the picture) pauses the film while it
+  // lasts. [_scrubbing]: one is under way. [_heldPlaying]: what the film was doing before it,
+  // which is what the play button and the auto-hide go by until the film is back to that
+  // ([_scrubOver]: the hand has let go and the seek has been sent).
+  bool _scrubbing = false;
+  bool? _heldPlaying;
+  bool _scrubOver = false;
+  Timer? _holdTimer;
+
+  /// The subtitle that was last on screen, for `V` to bring back.
+  String? _lastSubtitle;
 
   // One touch, from the first finger down to the last one up.
   int _touches = 0;
@@ -126,7 +207,7 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
   bool _completed = false;
   String? _pipKey;
 
-  bool get _desktop => PlayerEngine.isDesktop;
+  bool get _desktop => widget.desktop ?? PlayerEngine.isDesktop;
 
   @override
   void initState() {
@@ -140,8 +221,10 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
     // way back from Settings: the stream only reports CHANGES, so start from what is true.
     final now = ref.read(sessionProvider)?.engine;
     if (now != null && !now.isDisposed) {
-      _playing = now.player.state.playing;
-      _completed = now.player.state.completed;
+      final pb = now.snapshot;
+      _playing = pb.playing;
+      _completed = pb.completed;
+      if (pb.hasSubtitle) _lastSubtitle = pb.subtitleId;
     }
     _poke();
     _startBias();
@@ -154,6 +237,21 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
           // No reading: the first swipe starts from the middle.
         }
       }());
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final accessible = MediaQuery.accessibleNavigationOf(context);
+    if (accessible == _accessible) return;
+    _accessible = accessible;
+    // No setState: the build follows this by itself.
+    _idle?.cancel();
+    if (accessible) {
+      _controls = true;
+    } else {
+      _armIdle();
     }
   }
 
@@ -172,8 +270,11 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
     _readoutTimer?.cancel();
     _tapTimer?.cancel();
     _unlockTimer?.cancel();
+    _washTimer?.cancel();
+    _holdTimer?.cancel();
     _readout.dispose();
     _swipe.dispose();
+    _wash.dispose();
     _focus.dispose();
     super.dispose();
   }
@@ -196,16 +297,32 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
       _focus.requestFocus();
     }
     if (!_controls && mounted) setState(() => _controls = true);
+    _armIdle();
+  }
+
+  /// The controls go by themselves after [Tokens.controlsIdle] of a playing film, unless
+  /// something is open, or the phone is being driven by a screen reader: someone stepping
+  /// through the buttons one at a time must not have them taken away half-way.
+  void _armIdle() {
+    _idle?.cancel();
     _idle = Timer(Tokens.controlsIdle, () {
-      if (!mounted || !_playing) return;
+      if (!mounted || !_playing || _accessible) return;
       if (ref.read(boothOpenProvider) || _syncOpen || _menu != null) return;
-      setState(() => _controls = false);
+      setState(() {
+        _controls = false;
+        _quickHide = false;
+      });
     });
   }
 
   void _hideControls() {
     _idle?.cancel();
-    if (_playing && _menu == null) setState(() => _controls = false);
+    if (_playing && _menu == null) {
+      setState(() {
+        _controls = false;
+        _quickHide = false;
+      });
+    }
   }
 
   void _showReadout(String icon, String text, [double? level]) {
@@ -266,6 +383,8 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
     // The recognisers go with the lock: a swipe another finger still holds will never end.
     _gesture = _Gesture.dead;
     _swipe.value = null;
+    _abandonScrub();
+    _endTapRun();
     setState(() {
       _locked = true;
       _menu = null;
@@ -299,13 +418,23 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
   void _resetForFilm() {
     _tapTimer?.cancel();
     _unlockTimer?.cancel();
+    _holdTimer?.cancel();
     _taps = null;
+    _controlsBeforeTap = null;
+    _clickActed = false;
+    _tapGuard = false;
     _touches = 0;
     _gesture = _Gesture.none;
     _holding = false;
     _swipe.value = null;
+    _wash.value = null;
+    _scrubbing = false;
+    _scrubOver = false;
+    _heldPlaying = null;
+    _lastSubtitle = null;
     _pipKey = null; // the next tick sends this film's shape (and its way up) afresh
-    if (_locked || _unlockShown || _orient != FilmOrientation.auto) {
+    // Always rebuilt: the held play state and the tap guard above are drawn too.
+    if (mounted) {
       setState(() {
         _locked = false;
         _unlockShown = false;
@@ -377,7 +506,7 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
   void _volumeBy(double delta) {
     final s = _session;
     if (s == null) return;
-    final v = (s.engine.player.state.volume + delta).clamp(0.0, 150.0);
+    final v = (s.engine.snapshot.volume + delta).clamp(0.0, 150.0);
     unawaited(_notifier.setVolume(v));
     _showReadout(VolumeControl.iconFor(v, muted: false), 'Volume ${v.round()} %', v / 150);
   }
@@ -545,7 +674,6 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
     // While the leader counts, the film is hidden and paused: no key may act on it.
     if (s.threadingVisible) return KeyEventResult.ignored;
     final engine = s.engine;
-    final player = engine.player;
     final repeat = e is KeyRepeatEvent;
     _poke();
     void delay(bool later) {
@@ -557,7 +685,7 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
     final digit = _digitOf(k);
     if (digit != null) {
       if (repeat) return KeyEventResult.handled;
-      unawaited(_seekTo(percentSeek(digit, player.state.duration)));
+      unawaited(_seekTo(percentSeek(digit, engine.snapshot.duration)));
       _showReadout('rotate-cw', '${digit * 10} %');
     } else if (k == LogicalKeyboardKey.space ||
         k == LogicalKeyboardKey.mediaPlayPause ||
@@ -598,9 +726,34 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
     } else if (k == LogicalKeyboardKey.keyL) {
       if (!repeat) unawaited(_notifier.toggleLoop());
     } else if (k == LogicalKeyboardKey.bracketLeft || k == LogicalKeyboardKey.bracketRight) {
-      final next = stepSpeed(player.state.rate, faster: k == LogicalKeyboardKey.bracketRight);
-      unawaited(engine.setRate(next));
+      // Through the session: a speed the viewer chose is the speed the next video of this
+      // folder opens at.
+      final next = stepSpeed(engine.snapshot.rate, faster: k == LogicalKeyboardKey.bracketRight);
+      unawaited(_notifier.setRate(next));
       _showReadout('gauge', speedLabel(next));
+    } else if (k == LogicalKeyboardKey.backspace) {
+      if (repeat) return KeyEventResult.handled;
+      unawaited(_notifier.setRate(1));
+      _showReadout('gauge', 'Normal speed');
+    } else if (k == LogicalKeyboardKey.keyV) {
+      if (!repeat) _toggleSubtitles(s);
+    } else if (k == LogicalKeyboardKey.pageUp || k == LogicalKeyboardKey.pageDown) {
+      // A film without chapters: the keys are not ours.
+      if (s.chapters.isEmpty) return KeyEventResult.ignored;
+      final to = chapterStep(
+        s.chapters,
+        engine.snapshot.position.inMilliseconds / 1000,
+        forward: k == LogicalKeyboardKey.pageDown,
+      );
+      if (to != null) {
+        unawaited(_seekTo(Duration(milliseconds: (to.startSeconds * 1000).round())));
+        final title = to.title?.trim() ?? '';
+        _showReadout('list', title.isEmpty ? 'Chapter ${to.index + 1}' : title);
+      }
+    } else if (k == LogicalKeyboardKey.home) {
+      if (repeat) return KeyEventResult.handled;
+      unawaited(_seekTo(Duration.zero));
+      _showReadout('rotate-ccw', 'Back to the start');
     } else if (k == LogicalKeyboardKey.keyF) {
       if (!repeat) _toggleFullscreen();
     } else if (k == LogicalKeyboardKey.keyS) {
@@ -633,6 +786,47 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
       return KeyEventResult.ignored;
     }
     return KeyEventResult.handled;
+  }
+
+  /// `V`: subtitles off, or back on. "On" is the subtitle that was last showing; with none to
+  /// go back to, the one Marquee found for this film, else the file's first.
+  void _toggleSubtitles(FilmSession s) {
+    final engine = s.engine;
+    final pb = engine.snapshot;
+    if (pb.hasSubtitle) {
+      _lastSubtitle = pb.subtitleId;
+      unawaited(_notifier.subtitlesOff());
+      _showReadout('captions', 'Subtitles off');
+      return;
+    }
+    final attached = s.threading.attached;
+    final attachedId = attached is ExternalSubtitle ? engine.externalIdFor(attached.path) : null;
+    final last = pb.subtitleTracks.where((t) => t.id == _lastSubtitle).firstOrNull;
+    if (attached is ExternalSubtitle && (last == null || last.id == attachedId)) {
+      unawaited(_notifier.useAttachedSubtitle());
+      _showReadout(
+        'captions',
+        attachedSubtitleLabel(
+          attached.language,
+          sidecar: attached.provider == SubtitleProvider.sidecar,
+        ),
+      );
+      return;
+    }
+    final track = last ?? pb.subtitleTracks.firstOrNull;
+    if (track == null) {
+      _showReadout('captions', 'No subtitles for this video');
+      return;
+    }
+    unawaited(_notifier.selectSubtitle(track.id));
+    _showReadout(
+      'captions',
+      trackName(
+        track.language,
+        track.title,
+        fallback: engine.isExternal(track.id) ? 'Subtitle file' : 'Track ${track.id}',
+      ),
+    );
   }
 
   static int? _digitOf(LogicalKeyboardKey k) {
@@ -668,9 +862,8 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
 
   // ───────────────────────────── gestures ─────────────────────────────
 
-  /// A tap that lands. The first of a run waits for the double-tap window before it counts
-  /// as a single tap: so a double click goes fullscreen without also pausing and resuming
-  /// the film, and a double tap seeks without flashing the controls.
+  /// A tap that lands. The first of a run acts at once (see the top of the file); one that
+  /// follows it in the same place takes that back and is a double tap.
   void _onTapUp(TapUpDetails d) {
     if (_menu != null) {
       _closeMenu();
@@ -682,22 +875,67 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
       _tapTimer?.cancel();
       final count = run.count + 1;
       _taps = (zone: run.zone, count: count, at: at);
-      _tapTimer = Timer(_kTapStreak, () => _taps = null);
+      _tapTimer = Timer(_kTapStreak, _endTapRun);
+      if (count == 2) _takeBackFirstTap();
       _onTapAgain(run.zone, count);
       return;
     }
     _tapTimer?.cancel();
-    // A tap somewhere else while the first still waited: that first one was a single tap.
-    if (run != null && run.count == 1) _onSingleTap();
-    _taps = (
-      zone: _desktop ? 0 : tapZone(at.dx, MediaQuery.sizeOf(context).width),
-      count: 1,
-      at: at,
-    );
-    _tapTimer = Timer(kDoubleTapTimeout, () {
-      _taps = null;
-      if (mounted) _onSingleTap();
+    if (_desktop) {
+      // A click somewhere else while the first still waited: that first one was a single click.
+      if (run != null && run.count == 1 && !_clickActed) _onSingleTap();
+      _clickActed = false;
+      _taps = (zone: 0, count: 1, at: at);
+      _tapTimer = Timer(kClickWait, () {
+        if (!mounted) return;
+        _clickActed = true;
+        _onSingleTap();
+        // The run lives on to the end of the double-click time: a slower second click still
+        // goes fullscreen, and takes this pause back.
+        _tapTimer = Timer(kDoubleTapTimeout - kClickWait, _endTapRun);
+      });
+      return;
+    }
+    _taps = (zone: tapZone(at.dx, MediaQuery.sizeOf(context).width), count: 1, at: at);
+    final before = _controls;
+    _onSingleTap();
+    _controlsBeforeTap = before;
+    final guard = _controls && !before;
+    if (guard != _tapGuard) setState(() => _tapGuard = guard);
+    _tapTimer = Timer(kDoubleTapTimeout, _endTapRun);
+  }
+
+  /// No further tap came: the run is over, and controls a tap brought up take touches.
+  void _endTapRun() {
+    _tapTimer?.cancel();
+    _taps = null;
+    _controlsBeforeTap = null;
+    _clickActed = false;
+    if (_tapGuard && mounted) setState(() => _tapGuard = false);
+  }
+
+  /// The second tap of a run: whatever the first did by itself is undone before the double
+  /// tap acts. Touch: the controls go back to how they were. Mouse: a pause that had already
+  /// been made is played on.
+  void _takeBackFirstTap() {
+    if (_desktop) {
+      if (_clickActed) unawaited(_playPause());
+      _clickActed = false;
+      return;
+    }
+    final before = _controlsBeforeTap;
+    _controlsBeforeTap = null;
+    if (before == null || before == _controls) {
+      if (_tapGuard) setState(() => _tapGuard = false);
+      return;
+    }
+    _idle?.cancel();
+    setState(() {
+      _controls = before;
+      _quickHide = !before;
+      _tapGuard = false;
     });
+    if (before) _armIdle();
   }
 
   void _onSingleTap() {
@@ -707,6 +945,18 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
       // Desktop: a click plays / pauses (a double click goes fullscreen).
       unawaited(_playPause());
       _poke();
+    } else {
+      _controls ? _hideControls() : _poke();
+    }
+  }
+
+  /// A screen reader's "activate" on the picture: the controls on or off, nothing else. (It
+  /// has no place on the picture, so it is never the first half of a double tap.)
+  void _onSemanticTap() {
+    if (_locked) {
+      _showUnlock();
+    } else if (_menu != null) {
+      _closeMenu();
     } else {
       _controls ? _hideControls() : _poke();
     }
@@ -722,15 +972,17 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
       if (count.isEven) unawaited(_playPause());
       return;
     }
-    // One step per tap after the first; mpv adds queued relative seeks up, and the readout
-    // shows the running total.
+    // One step per tap after the first; mpv adds queued relative seeks up, and the wash on
+    // that side of the picture shows the running total.
     final step = _seekStep;
+    final s = _session;
+    if (s == null || s.threadingVisible) return;
     unawaited(_seekBy(Duration(seconds: zone * step)));
-    final total = (count - 1) * step;
-    _showReadout(
-      zone < 0 ? 'rotate-ccw' : 'rotate-cw',
-      zone < 0 ? '$total s back' : '$total s forward',
-    );
+    _readoutTimer?.cancel();
+    _readout.value = null; // one message at a time
+    _wash.value = (forward: zone > 0, total: (count - 1) * step, serial: ++_washSerial);
+    _washTimer?.cancel();
+    _washTimer = Timer(_kWashShown, () => _wash.value = null);
   }
 
   void _onWheel(PointerSignalEvent e) {
@@ -778,7 +1030,7 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
     // Two fingers resting on the glass are the start of a pinch, not a hold.
     if (s == null || s.threadingVisible || _touches > 1) return;
     _holding = true;
-    _rateBeforeHold = s.engine.player.state.rate;
+    _rateBeforeHold = s.engine.snapshot.rate;
     unawaited(s.engine.setRate(2));
     _showReadout('gauge', '2× while held');
   }
@@ -831,7 +1083,7 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
           _gesture = Platform.isAndroid ? _Gesture.brightness : _Gesture.dead;
         } else if (x > width * 0.6 && x < width - insets.right - 8) {
           _gesture = _Gesture.volume;
-          _dragVolume = s.engine.player.state.volume;
+          _dragVolume = s.engine.snapshot.volume;
         } else {
           _gesture = _Gesture.dead;
         }
@@ -842,7 +1094,7 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
           _gesture = _Gesture.dead;
         } else {
           _gesture = _Gesture.seek;
-          _seekFrom = s.engine.player.state.position.inMilliseconds / 1000;
+          _seekFrom = s.engine.snapshot.position.inMilliseconds / 1000;
           // Measured from here, not from where the finger landed: the readout opens at +0:00.
           _seekOriginX = now.dx;
         }
@@ -869,14 +1121,15 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
           _dragVolume / 150,
         );
       case _Gesture.seek:
-        // Only the readout moves: the film is sought once, when the finger lifts.
+        // The readout moves, and the picture with it (a stream's does not: see [_scrubTo]).
         final target = swipeSeekTarget(
           startSeconds: _seekFrom,
           dragPx: d.localFocalPoint.dx - _seekOriginX,
           widthPx: MediaQuery.sizeOf(context).width,
-          durationSeconds: s.engine.player.state.duration.inMilliseconds / 1000,
+          durationSeconds: s.engine.snapshot.duration.inMilliseconds / 1000,
         );
         _swipe.value = (target: target, delta: target - _seekFrom);
+        _scrubTo(target);
       case _Gesture.pinch:
         if (d.pointerCount < 2) return;
         // Measured from the last switch, so the same pinch can go out and come back in.
@@ -902,15 +1155,103 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
     if (was != _Gesture.seek) return;
     final swipe = _swipe.value;
     _swipe.value = null;
-    // Lifted is a seek. Taken by the system, or joined by a second finger, is a change of mind.
-    if (swipe == null || _touchCancelled || d.pointerCount > 0 || swipe.delta.abs() < 1) return;
-    final known = (_session?.engine.player.state.duration ?? Duration.zero) > Duration.zero;
-    if (known) {
-      unawaited(_seekTo(Duration(milliseconds: (swipe.target * 1000).round())));
+    // Lifted is a seek. Taken by the system, or joined by a second finger, is a change of
+    // mind: the picture that followed the finger goes back to where it set out from.
+    if (swipe == null || _touchCancelled || d.pointerCount > 0 || swipe.delta.abs() < 1) {
+      _abandonScrub(to: _seekFrom);
+      return;
+    }
+    if (_scrubbing) {
+      _scrubEnd(swipe.target);
     } else {
-      unawaited(_seekBy(Duration(milliseconds: (swipe.delta * 1000).round())));
+      final known = (_session?.engine.snapshot.duration ?? Duration.zero) > Duration.zero;
+      if (known) {
+        unawaited(_seekTo(Duration(milliseconds: (swipe.target * 1000).round())));
+      } else {
+        unawaited(_seekBy(Duration(milliseconds: (swipe.delta * 1000).round())));
+      }
     }
     _showReadout(swipe.delta < 0 ? 'rotate-ccw' : 'rotate-cw', signedClock(swipe.delta));
+  }
+
+  // ───────────────────────────── scrubbing ─────────────────────────────
+
+  /// The hand (on the seek bar, or swiping the picture) is at [seconds]: the picture goes
+  /// there. The first call of a drag pauses the film for its length (the session does: the
+  /// pictures passed are seen, not heard), and from then until the film plays again the play
+  /// button keeps showing what it was doing before. Not for a stream, where every jump is a
+  /// new request: that one is sought once, on release, as before.
+  void _scrubTo(double seconds) {
+    final s = _session;
+    if (s == null || s.threadingVisible || s.file.isRemote) return;
+    final pb = s.engine.snapshot;
+    if (pb.duration <= Duration.zero) return; // not loaded yet: nowhere to go
+    if (!_scrubbing) {
+      _scrubbing = true;
+      _scrubOver = false;
+      _holdTimer?.cancel();
+      // A drag begun before the last one's film was playing again: still "was playing".
+      final was = _heldPlaying ?? pb.playing;
+      if (was != _heldPlaying) setState(() => _heldPlaying = was);
+      _notifier.scrubStart();
+    }
+    _notifier.scrub(Duration(milliseconds: (seconds * 1000).round()));
+  }
+
+  /// The hand let go at [seconds]: the film lands there exactly and plays on if it was.
+  void _scrubEnd(double seconds) {
+    if (!_scrubbing) return;
+    _scrubbing = false;
+    final engine = _session?.engine;
+    unawaited(() async {
+      try {
+        await _notifier.scrubEnd(Duration(milliseconds: (seconds * 1000).round()));
+      } finally {
+        if (mounted && !_scrubbing && identical(_session?.engine, engine)) {
+          _scrubOver = true;
+          // "Playing" comes back an event later: the hold goes when it does, or at the
+          // latest after a second (a film that could not be started again).
+          _holdTimer?.cancel();
+          _holdTimer = Timer(const Duration(seconds: 1), _endHeldPlaying);
+          if (engine != null && engine.snapshot.playing == _heldPlaying) _endHeldPlaying();
+        }
+      }
+    }());
+  }
+
+  /// A scrub whose hand is gone without letting go (the system took the touch, the screen was
+  /// locked, the film went into the little window): it ends at [to], or where it had got to.
+  void _abandonScrub({double? to}) {
+    if (!_scrubbing) return;
+    final at = _session?.engine.snapshot.position.inMilliseconds;
+    _scrubEnd(to ?? (at ?? 0) / 1000);
+  }
+
+  /// The film is doing again what it did before the scrub (or never will): back to its word.
+  void _endHeldPlaying() {
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    _scrubOver = false;
+    if (_heldPlaying == null || !mounted) return;
+    setState(() => _heldPlaying = null);
+    final pb = _session?.engine.snapshot;
+    if (pb != null) _onPlayState(pb.playing, pb.completed);
+  }
+
+  /// What the room does when the film starts or stops: stopped, the controls show and stay;
+  /// playing, they show and then leave.
+  void _onPlayState(bool playing, bool completed) {
+    if (playing == _playing && completed == _completed) return;
+    setState(() {
+      _playing = playing;
+      _completed = completed;
+    });
+    if (!playing) {
+      _idle?.cancel();
+      if (!_controls) setState(() => _controls = true);
+    } else {
+      _poke();
+    }
   }
 
   /// "Up next" says the next film's title the way the Library does ("Severance S02E04"),
@@ -932,23 +1273,18 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
     final session = ref.watch(sessionProvider);
     final booth = ref.watch(boothOpenProvider);
     final cue = ref.watch(cueSheetProvider);
+    // The subtitle panel or the timing rule is open: the picture moves aside for it.
+    final inset = ref.watch(pictureInsetProvider);
     final settings = ref.watch(settingsValueProvider);
     final fullscreen = ref.watch(fullscreenProvider);
     ref.listen(playbackProvider, (_, next) {
       final pb = next.value;
       if (pb == null) return;
-      if (pb.playing != _playing || pb.completed != _completed) {
-        setState(() {
-          _playing = pb.playing;
-          _completed = pb.completed;
-        });
-        if (!pb.playing) {
-          _idle?.cancel();
-          if (!_controls) setState(() => _controls = true);
-        } else {
-          _poke();
-        }
-      }
+      if (pb.hasSubtitle) _lastSubtitle = pb.subtitleId;
+      // A scrub pauses the film under the hand: the room goes by what it was doing before
+      // until it is doing that again.
+      if (_heldPlaying != null && _scrubOver && pb.playing == _heldPlaying) _endHeldPlaying();
+      _onPlayState(_heldPlaying ?? pb.playing, pb.completed);
       if (Platform.isAndroid && pb.width > 0 && pb.height > 0) {
         final key = '${pb.width}x${pb.height}:${pb.playing}';
         if (key != _pipKey) {
@@ -969,6 +1305,8 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
       _touches = 0;
       _gesture = _Gesture.none;
       _swipe.value = null;
+      _abandonScrub();
+      _endTapRun();
       _releaseHold();
       if (!inPip) _applyOrientation();
     });
@@ -1000,9 +1338,14 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
     final showUpNext = upNextAt != null && upNext != null && !session.threadingVisible;
     final pad = MediaQuery.paddingOf(context);
     final size = MediaQuery.sizeOf(context);
-    final shown = _controls && !_locked;
     ref.watch(noticeProvider.select((n) => n == null)); // the guide's turn comes after it
     final hints = _hints || _firstHintDue(session, settings);
+    // Not under the gesture guide: its ground is see-through, and the play button showed
+    // through its words.
+    final shown = _controls && !_locked && !hints;
+    final reduced = House.of(context).reducedMotion;
+    final menu = _menu;
+    final error = session.error;
     final touch = !_desktop && !_locked;
     // Video details sit under the title. Where the play button is in the middle of the
     // picture (phones, narrow windows) they must end above it: a room too short for the
@@ -1021,8 +1364,15 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
       onFullscreen: _toggleFullscreen,
       onToggleSync: () => setState(() => _syncOpen = !_syncOpen),
       onSeekBy: (d) => unawaited(_seekBy(d)),
-      onSeek: (v) => unawaited(_seekTo(Duration(milliseconds: (v * 1000).round()))),
-      onScrub: (_) => _idle?.cancel(),
+      // The bar says "seek" for a tap on it and for the end of a drag: the drag's is the
+      // scrub's landing.
+      onSeek: (v) => _scrubbing
+          ? _scrubEnd(v)
+          : unawaited(_seekTo(Duration(milliseconds: (v * 1000).round()))),
+      onScrub: (v) {
+        _idle?.cancel();
+        _scrubTo(v);
+      },
       onScrubEnd: _poke,
       onVolume: (v) => unawaited(_notifier.setVolume(v)),
       onMenu: _openMenu,
@@ -1055,17 +1405,28 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
             fit: StackFit.expand,
             children: [
               if (settings.biasLight) Walls(stops: _stops),
-              PictureLayer(
-                engine: engine,
-                fit: session.fit,
-                transparent: settings.biasLight && _stops != null,
-              ),
-              if (Platform.isAndroid)
-                SystemFontSubtitles(
-                  engine: engine,
-                  settings: settings,
-                  lifted: shown && !session.threadingVisible,
+              // The picture, and the subtitles Flutter draws on it, step aside together.
+              AnimatedPadding(
+                padding: inset,
+                duration: reduced ? Duration.zero : Tokens.durBase,
+                curve: Tokens.easeOut,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    PictureLayer(
+                      engine: engine,
+                      fit: session.fit,
+                      transparent: settings.biasLight && _stops != null,
+                    ),
+                    if (Platform.isAndroid)
+                      SystemFontSubtitles(
+                        engine: engine,
+                        settings: settings,
+                        lifted: shown && !session.threadingVisible,
+                      ),
+                  ],
                 ),
+              ),
               // The gesture surface: below the controls, beside (never around) the overlays.
               // Locked, it hears one thing: a tap, which shows the way out.
               Listener(
@@ -1076,42 +1437,57 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
                 child: MouseRegion(
                   cursor: hideCursor ? SystemMouseCursors.none : MouseCursor.defer,
                   onHover: (_) => _poke(),
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapUp: _locked ? (_) => _showUnlock() : _onTapUp,
-                    onSecondaryTap: _desktop ? () => _openMenu(AuditoriumMenu.more) : null,
-                    onLongPressStart: touch ? _onHoldStart : null,
-                    onLongPressEnd: touch ? _onHoldEnd : null,
-                    onScaleStart: touch ? _onScaleStart : null,
-                    onScaleUpdate: touch ? _onScaleUpdate : null,
-                    onScaleEnd: touch ? _onScaleEnd : null,
+                  // With the controls away this is the one thing a screen reader finds on the
+                  // picture, so it says what it is and how to get the controls back. The
+                  // detector's own gestures (a tap with a place, a hold) mean nothing to it.
+                  child: Semantics(
+                    container: true,
+                    label: 'Video',
+                    hint: 'Double tap to show or hide the controls',
+                    onTap: _onSemanticTap,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      excludeFromSemantics: true,
+                      onTapUp: _locked ? (_) => _showUnlock() : _onTapUp,
+                      onSecondaryTap: _desktop ? () => _openMenu(AuditoriumMenu.more) : null,
+                      onLongPressStart: touch ? _onHoldStart : null,
+                      onLongPressEnd: touch ? _onHoldEnd : null,
+                      onScaleStart: touch ? _onScaleStart : null,
+                      onScaleUpdate: touch ? _onScaleUpdate : null,
+                      onScaleEnd: touch ? _onScaleEnd : null,
+                    ),
                   ),
                 ),
               ),
               RepaintBoundary(
                 child: IgnorePointer(
-                  ignoring: !shown,
-                  child: AnimatedOpacity(
-                    opacity: shown ? 1 : 0,
-                    duration: shown ? Tokens.durFast : Tokens.durSlow,
-                    curve: shown ? Tokens.easeOut : Tokens.easeInOut,
-                    child: MouseRegion(
-                      onHover: (_) => _idle?.cancel(),
-                      onExit: (_) => _poke(),
-                      // A control takes its own touches; the empty picture between the bars
-                      // still reaches the gesture surface below. (`opaque: false` let EVERY
-                      // touch through as well: a thumb resting on the seek bar became a
-                      // long-press 2x, and a swipe from the bar changed the volume.)
-                      hitTestBehavior: HitTestBehavior.deferToChild,
-                      child: ControlsLayer(
-                        session: session,
-                        visible: shown,
-                        desktop: _desktop,
-                        fullscreen: fullscreen,
-                        menu: _menu,
-                        syncOpen: _syncOpen,
-                        orientation: _orient,
-                        actions: actions,
+                  ignoring: !shown || _tapGuard,
+                  child: ExcludeSemantics(
+                    excluding: !shown,
+                    child: AnimatedOpacity(
+                      key: kAuditoriumControlsKey,
+                      opacity: shown ? 1 : 0,
+                      duration: shown || _quickHide ? Tokens.durFast : Tokens.durSlow,
+                      curve: shown ? Tokens.easeOut : Tokens.easeInOut,
+                      child: MouseRegion(
+                        onHover: (_) => _idle?.cancel(),
+                        onExit: (_) => _poke(),
+                        // A control takes its own touches; the empty picture between the bars
+                        // still reaches the gesture surface below. (`opaque: false` let EVERY
+                        // touch through as well: a thumb resting on the seek bar became a
+                        // long-press 2x, and a swipe from the bar changed the volume.)
+                        hitTestBehavior: HitTestBehavior.deferToChild,
+                        child: ControlsLayer(
+                          session: session,
+                          visible: shown,
+                          desktop: _desktop,
+                          fullscreen: fullscreen,
+                          menu: _menu,
+                          syncOpen: _syncOpen,
+                          orientation: _orient,
+                          actions: actions,
+                          heldPlaying: _heldPlaying,
+                        ),
                       ),
                     ),
                   ),
@@ -1119,16 +1495,18 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
               ),
               // Under the title, clear of the bottom bar and of the play button in the middle;
               // it stays while the controls hide.
-              if (_details && !session.threadingVisible)
-                Positioned(
-                  left: Tokens.space4,
-                  right: Tokens.space4,
-                  top: detailsTop,
-                  height: detailsRoom,
-                  child: IgnorePointer(
-                    ignoring: _locked,
-                    child: Align(
-                      alignment: Alignment.topLeft,
+              Positioned(
+                left: Tokens.space4,
+                right: Tokens.space4,
+                top: detailsTop,
+                height: detailsRoom,
+                child: IgnorePointer(
+                  ignoring: _locked,
+                  child: Align(
+                    alignment: Alignment.topLeft,
+                    child: Appear(
+                      show: _details && !session.threadingVisible,
+                      style: AppearStyle.guide,
                       child: FittedBox(
                         fit: BoxFit.scaleDown,
                         alignment: Alignment.topLeft,
@@ -1146,104 +1524,137 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
                     ),
                   ),
                 ),
+              ),
               // "Skip intro": there even when the controls are not. A menu or the "Up next"
               // card takes the same corner, so it steps aside for them.
-              if (_menu == null && !showUpNext && !booth && !_locked)
-                Positioned(
-                  right: Tokens.space4,
-                  bottom: pad.bottom + (_desktop ? 104 : 132),
-                  child: SkipChapterButton(
-                    desktop: _desktop,
-                    onSkipped: (label) => _showReadout('skip-forward', label),
-                  ),
+              Positioned(
+                right: Tokens.space4,
+                bottom: pad.bottom + (_desktop ? 104 : 132),
+                child: SkipChapterButton(
+                  desktop: _desktop,
+                  show: menu == null && !showUpNext && !booth && !_locked,
+                  onSkipped: (label) => _showReadout('skip-forward', label),
                 ),
-              if (_menu != null) ...[
+              ),
+              // A tap outside the menu closes it. Gone the moment the menu starts to leave:
+              // nothing that is on its way out may take a tap meant for the picture.
+              if (menu != null)
                 Positioned.fill(
                   child: GestureDetector(behavior: HitTestBehavior.opaque, onTap: _closeMenu),
                 ),
-                MenuSlot(
-                  desktop: _desktop,
-                  builder: (maxHeight, sheet) => MenuPanel(
-                    menu: _menu!,
-                    canGoBack: _menuTrail.isNotEmpty,
-                    maxHeight: maxHeight,
-                    fill: sheet,
-                    onBack: () => setState(() => _menu = _menuTrail.removeLast()),
-                    onClose: _closeMenu,
-                    onOpen: (m) => _openMenu(m, sub: true),
-                    onPickSubtitle: () => unawaited(_pickSubtitle()),
-                    onBooth: _openBooth,
-                    onCueSheet: () {
-                      _closeMenu();
-                      ref.read(cueSheetProvider.notifier).set(true);
-                    },
-                    onDetails: () {
-                      _closeMenu();
-                      _toggleDetails();
-                    },
-                    onSync: () {
-                      _closeMenu();
-                      setState(() => _syncOpen = true);
-                    },
-                    onGestures: _desktop
-                        ? null
-                        : () {
+              MenuSlot(
+                desktop: _desktop,
+                builder: (maxHeight, sheet) => Appear(
+                  show: menu != null,
+                  style: sheet ? AppearStyle.sheet : AppearStyle.popover,
+                  child: menu == null
+                      ? null
+                      : MenuPanel(
+                          menu: menu,
+                          canGoBack: _menuTrail.isNotEmpty,
+                          maxHeight: maxHeight,
+                          fill: sheet,
+                          onBack: () => setState(() => _menu = _menuTrail.removeLast()),
+                          onClose: _closeMenu,
+                          onOpen: (m) => _openMenu(m, sub: true),
+                          onPickSubtitle: () => unawaited(_pickSubtitle()),
+                          onBooth: _openBooth,
+                          onCueSheet: () {
                             _closeMenu();
-                            setState(() => _hints = true);
+                            ref.read(cueSheetProvider.notifier).set(true);
                           },
-                    onRotate: Platform.isAndroid ? _cycleOrientation : null,
-                    orientation: _orient,
-                    desktop: _desktop,
-                  ),
+                          onDetails: () {
+                            _closeMenu();
+                            _toggleDetails();
+                          },
+                          onSync: () {
+                            _closeMenu();
+                            setState(() => _syncOpen = true);
+                          },
+                          onGestures: _desktop
+                              ? null
+                              : () {
+                                  _closeMenu();
+                                  setState(() => _hints = true);
+                                },
+                          onRotate: Platform.isAndroid ? _cycleOrientation : null,
+                          orientation: _orient,
+                          desktop: _desktop,
+                        ),
                 ),
-              ],
+              ),
               // The readouts rebuild alone: a swipe moves them sixty times a second.
               IgnorePointer(
                 child: ValueListenableBuilder(
-                  valueListenable: _readout,
-                  builder: (context, readout, _) => readout == null
-                      ? const SizedBox.shrink()
-                      : Align(
-                          alignment: const Alignment(0, -0.45),
-                          child: LevelReadout(
-                            icon: readout.icon,
-                            text: readout.text,
-                            level: readout.level,
-                          ),
-                        ),
+                  valueListenable: _wash,
+                  builder: (context, wash, _) => Appear(
+                    show: wash != null,
+                    style: AppearStyle.readout,
+                    child: wash == null
+                        ? null
+                        : SeekWash(forward: wash.forward, total: wash.total, serial: wash.serial),
+                  ),
                 ),
               ),
               IgnorePointer(
-                child: ValueListenableBuilder(
-                  valueListenable: _swipe,
-                  builder: (context, swipe, _) => swipe == null
-                      ? const SizedBox.shrink()
-                      : Align(
-                          alignment: const Alignment(0, -0.45),
-                          child: SeekReadout(
-                            time: clockOf(swipe.target),
-                            delta: signedClock(swipe.delta),
+                child: Align(
+                  alignment: const Alignment(0, -0.45),
+                  child: ValueListenableBuilder(
+                    valueListenable: _readout,
+                    builder: (context, readout, _) => Appear(
+                      show: readout != null,
+                      style: AppearStyle.readout,
+                      child: readout == null
+                          ? null
+                          : LevelReadout(
+                              icon: readout.icon,
+                              text: readout.text,
+                              level: readout.level,
+                            ),
+                    ),
+                  ),
+                ),
+              ),
+              IgnorePointer(
+                child: Align(
+                  alignment: const Alignment(0, -0.45),
+                  child: ValueListenableBuilder(
+                    valueListenable: _swipe,
+                    builder: (context, swipe, _) => Appear(
+                      show: swipe != null,
+                      style: AppearStyle.readout,
+                      child: swipe == null
+                          ? null
+                          : SeekReadout(
+                              time: clockOf(swipe.target),
+                              delta: signedClock(swipe.delta),
+                            ),
+                    ),
+                  ),
+                ),
+              ),
+              Positioned(
+                right: Tokens.space5,
+                // A phone held sideways: just clear of the bar, so the card ends under the
+                // top one.
+                bottom: pad.bottom + (size.height < kShortRoom ? 108 : 120),
+                child: Appear(
+                  show: showUpNext,
+                  style: AppearStyle.pill,
+                  child: !showUpNext
+                      ? null
+                      : IgnorePointer(
+                          ignoring: _locked,
+                          child: UpNextCard(
+                            key: ValueKey(upNext),
+                            name: _upNextName(upNext),
+                            at: upNextAt,
+                            onPlay: () => unawaited(_notifier.playUpNext()),
+                            onCancel: _notifier.cancelUpNext,
                           ),
                         ),
                 ),
               ),
-              if (showUpNext)
-                Positioned(
-                  right: Tokens.space5,
-                  // A phone held sideways: just clear of the bar, so the card ends under the
-                  // top one.
-                  bottom: pad.bottom + (size.height < kShortRoom ? 108 : 120),
-                  child: IgnorePointer(
-                    ignoring: _locked,
-                    child: UpNextCard(
-                      key: ValueKey(upNext),
-                      name: _upNextName(upNext),
-                      at: upNextAt,
-                      onPlay: () => unawaited(_notifier.playUpNext()),
-                      onCancel: _notifier.cancelUpNext,
-                    ),
-                  ),
-                ),
               if (_locked)
                 Positioned(
                   left: 0,
@@ -1262,24 +1673,41 @@ class _AuditoriumScreenState extends ConsumerState<AuditoriumScreen> {
                 ),
               // Over the controls too: a file that cannot play has nothing to control, and
               // the play button in the middle of a phone must not sit on the sentence.
-              if (session.error != null)
-                Undecodable(
-                  sentence: session.error!,
-                  fileName: session.file.displayName,
-                  // The same file again, through the one way in: it closes what is here first.
-                  onRetry: () => unawaited(_notifier.open(session.file)),
-                  onBack: () => unawaited(_notifier.close()),
-                ),
-              if (hints)
-                GestureGuide(
-                  seekStep: settings.seekStepSeconds,
-                  brightness: Platform.isAndroid,
-                  swipeToSeek: settings.swipeToSeek,
-                  onDone: _closeHints,
-                ),
-              if (booth) const BoothSheet(),
-              if (session.threadingVisible) const ThreadingOverlay(),
-              if (cue) const CueSheet(),
+              Appear(
+                show: error != null,
+                style: AppearStyle.guide,
+                child: error == null
+                    ? null
+                    : Undecodable(
+                        sentence: error,
+                        fileName: session.file.displayName,
+                        // The same file again, through the one way in: it closes what is here
+                        // first.
+                        onRetry: () => unawaited(_notifier.open(session.file)),
+                        // Only while hardware decoding is on: off, there is nothing to try.
+                        onWithoutHardware: settings.hwdec == 'no'
+                            ? null
+                            : () => unawaited(_notifier.retryWithoutHardwareDecoding()),
+                        onBack: () => unawaited(_notifier.close()),
+                      ),
+              ),
+              Appear(
+                show: hints,
+                style: AppearStyle.guide,
+                child: !hints
+                    ? null
+                    : GestureGuide(
+                        seekStep: settings.seekStepSeconds,
+                        brightness: Platform.isAndroid,
+                        swipeToSeek: settings.swipeToSeek,
+                        onDone: _closeHints,
+                      ),
+              ),
+              // The subtitle panel and the opening countdown stay mounted: each decides for
+              // itself when it shows, and sees itself out.
+              const BoothHost(),
+              const ThreadingOverlay(),
+              Appear(show: cue, style: AppearStyle.guide, child: const CueSheet()),
             ],
           ),
         ),

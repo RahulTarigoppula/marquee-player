@@ -1,7 +1,7 @@
 // The Auditorium's own small controls, drawn ON the picture: glyph buttons with a soft wash,
 // the volume slider, the menu panel, its rows and where it sits, the swipe readouts, the
-// "Skip intro" pill, the "Unlock" pill, the video details panel, the "Up next" card and the
-// picture of the touch gestures. They read the Auditorium palette only (playback is always
+// "Skip intro" pill, the "Unlock" pill, the video details panel, the "Up next" card, the wash
+// a double tap leaves on its side of the picture and the picture of the touch gestures. They read the Auditorium palette only (playback is always
 // the Auditorium). Pure presentation: the screenshot tests draw them.
 import 'dart:async';
 import 'dart:math' as math;
@@ -64,6 +64,71 @@ class CtlButton extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// A small mark on the corner of a control ([child], usually a [CtlButton]): a number when
+/// there is something waiting behind it ([count] above zero), or a turning ring while work for
+/// it is going on ([busy], which wins: the number follows when the work is done). It takes no
+/// touches and says nothing itself: the control's own label carries the news.
+class CtlBadge extends StatelessWidget {
+  final Widget child;
+  final int count;
+  final bool busy;
+  const CtlBadge({super.key, required this.child, this.count = 0, this.busy = false});
+
+  @override
+  Widget build(BuildContext context) {
+    if (!busy && count <= 0) return child;
+    final p = House.paletteOf(context);
+    final Widget mark;
+    if (busy) {
+      // Reduced motion: a still dot says the same without turning.
+      mark = House.of(context).reducedMotion
+          ? Container(
+              width: 8,
+              height: 8,
+              decoration: BoxDecoration(shape: BoxShape.circle, color: p.accent),
+            )
+          : SizedBox(
+              width: 12,
+              height: 12,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: p.accent,
+                backgroundColor: p.bg.withValues(alpha: 0.6),
+              ),
+            );
+    } else {
+      mark = Container(
+        constraints: const BoxConstraints(minWidth: 16, minHeight: 16),
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        decoration: BoxDecoration(
+          color: p.accent,
+          borderRadius: BorderRadius.circular(Tokens.radiusFull),
+        ),
+        child: Center(
+          widthFactor: 1,
+          heightFactor: 1,
+          child: Text(
+            count > 9 ? '9+' : '$count',
+            softWrap: false,
+            style: Txt.mono(11, p.accentInk, weight: FontWeight.w700).copyWith(height: 1.2),
+          ),
+        ),
+      );
+    }
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        child,
+        Positioned(
+          top: 4,
+          right: 2,
+          child: IgnorePointer(child: ExcludeSemantics(child: mark)),
+        ),
+      ],
     );
   }
 }
@@ -137,8 +202,24 @@ class PlayButton extends StatelessWidget {
             BoxShadow(color: p.accent.withValues(alpha: s.lit ? 0.5 : 0.3), blurRadius: 16),
           ],
         ),
-        child: Center(
-          child: LucideIcon(playing ? 'pause' : 'play', color: p.accentInk, size: size * 0.45),
+        // The glyph changes hands in 120 ms: the new one grows in from 0.8 as the old fades.
+        child: AnimatedSwitcher(
+          duration: Tokens.durFast,
+          transitionBuilder: (child, animation) => FadeTransition(
+            opacity: animation,
+            child: House.of(context).reducedMotion
+                ? child
+                : ScaleTransition(
+                    scale: Tween<double>(begin: 0.8, end: 1).animate(animation),
+                    child: child,
+                  ),
+          ),
+          child: LucideIcon(
+            playing ? 'pause' : 'play',
+            key: ValueKey(playing),
+            color: p.accentInk,
+            size: size * 0.45,
+          ),
         ),
       ),
     );
@@ -784,6 +865,150 @@ class SeekReadout extends StatelessWidget {
   }
 }
 
+/// What a double tap on the left or right third of the picture leaves behind: a soft wash
+/// that opens from that edge and fades in 320 ms, and how far the taps have moved the film so
+/// far (`+20 s`). Each further tap ([serial] counts them) sets the wash off again and the
+/// total grows. It fills its parent; the screen gives it the whole room.
+class SeekWash extends StatefulWidget {
+  final bool forward;
+
+  /// Seconds jumped by this run of taps so far.
+  final int total;
+
+  /// A number that changes with every tap, so the same total twice still washes twice.
+  final int serial;
+
+  /// Holds the wash still at this point of its 320 ms (0 to 1) instead of running it: a
+  /// picture of it, for the screenshot tests. Null, as the player has it: it runs.
+  final double? still;
+  const SeekWash({
+    super.key,
+    required this.forward,
+    required this.total,
+    this.serial = 0,
+    this.still,
+  });
+
+  @override
+  State<SeekWash> createState() => _SeekWashState();
+}
+
+class _SeekWashState extends State<SeekWash> with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 320),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_c.status == AnimationStatus.dismissed) _run();
+  }
+
+  @override
+  void didUpdateWidget(SeekWash old) {
+    super.didUpdateWidget(old);
+    if (old.serial != widget.serial || old.forward != widget.forward) _run();
+  }
+
+  void _run() {
+    final still = widget.still;
+    if (still != null) {
+      _c.value = still;
+    } else if (House.of(context).reducedMotion) {
+      // Reduced motion: the number alone (the wash is spent at 1).
+      _c.value = 1;
+    } else {
+      _c.forward(from: 0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = House.paletteOf(context);
+    final forward = widget.forward;
+    return Semantics(
+      liveRegion: true,
+      label: '${forward ? 'Forward' : 'Back'} ${widget.total} seconds',
+      child: ExcludeSemantics(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            RepaintBoundary(
+              child: AnimatedBuilder(
+                animation: _c,
+                builder: (context, _) => CustomPaint(
+                  painter: _WashPainter(
+                    forward: forward,
+                    t: Tokens.easeOut.transform(_c.value),
+                    color: p.ink,
+                  ),
+                ),
+              ),
+            ),
+            // In the middle of its third, at the height the other readouts use.
+            Align(
+              alignment: Alignment(forward ? 2 / 3 : -2 / 3, -0.45),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: Tokens.space4,
+                  vertical: Tokens.space3,
+                ),
+                decoration: BoxDecoration(
+                  color: p.bg.withValues(alpha: 0.78),
+                  borderRadius: BorderRadius.circular(Tokens.radiusLg),
+                  border: Border.all(color: p.border),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    LucideIcon(forward ? 'rotate-cw' : 'rotate-ccw', size: 20, color: p.ink),
+                    const SizedBox(width: Tokens.space2),
+                    Text(
+                      '${forward ? '+' : '-'}${widget.total} s',
+                      style: Txt.mono(Tokens.textBase, p.ink, weight: FontWeight.w500),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The wash itself: part of a circle whose centre is on the tapped edge, half-way up. It
+/// starts at 60 % of its size and is gone by the time it is whole.
+class _WashPainter extends CustomPainter {
+  final bool forward;
+  final double t;
+  final Color color;
+  _WashPainter({required this.forward, required this.t, required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final alpha = 0.16 * (1 - t);
+    if (alpha <= 0) return;
+    final reach = math.min(size.width * 0.36, size.height * 0.9);
+    canvas.drawCircle(
+      Offset(forward ? size.width : 0, size.height / 2),
+      reach * (0.6 + 0.4 * t),
+      Paint()..color = color.withValues(alpha: alpha),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_WashPainter o) => o.t != t || o.forward != forward || o.color != color;
+}
+
 /// The one thing a locked screen shows, and only for a moment after a tap: the way out.
 /// A tap or a hold unlocks.
 class UnlockPill extends StatelessWidget {
@@ -918,10 +1143,14 @@ class _UpNextCardState extends State<UpNextCard> {
   }
 }
 
+/// The seek bar's fine mode, in the gesture guide: nothing else in the app says it exists.
+const String kFineSeekHint = 'On the seek bar: slide up for small steps';
+
 /// The touch gestures, drawn where they work: the left side, anywhere, the right side. Shown
 /// once over the first film on a phone, and again from More › Touch gestures. It lists only
 /// what this phone and these settings really do: [brightness] is the left-side slide (Android),
 /// [swipeToSeek] the sideways one (Settings), [seekStep] the seconds a double-tap jumps.
+/// Under the three sides, one line for the gesture that lives on the seek bar ([kFineSeekHint]).
 /// A tap anywhere sends it away, as "Got it" does.
 class GestureGuide extends StatelessWidget {
   final int seekStep;
@@ -1022,7 +1251,25 @@ class GestureGuide extends StatelessWidget {
                     else
                       title,
                     SizedBox(height: short ? Tokens.space2 : Tokens.space5),
-                    Flexible(child: SingleChildScrollView(child: zones)),
+                    Flexible(
+                      child: SingleChildScrollView(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            zones,
+                            SizedBox(height: short ? Tokens.space2 : Tokens.space4),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: Tokens.space4),
+                              child: Text(
+                                kFineSeekHint,
+                                textAlign: TextAlign.center,
+                                style: Txt.body(Tokens.textSm, p.inkMuted),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                     if (!short) ...[const SizedBox(height: Tokens.space5), done],
                   ],
                 ),

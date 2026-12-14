@@ -177,10 +177,15 @@ The same map drives the `?` cue-sheet overlay; both come from `design/cue-sheet.
 | `L` | A–B loop: set A, set B, clear |
 | `[` | Slower (pitch-corrected) |
 | `]` | Faster (pitch-corrected) |
+| `Backspace` | Normal speed |
 | `F` | Fullscreen (or double-click the picture) |
 | `S` | Subtitle booth |
+| `V` | Subtitles on / off |
 | `A` | Next audio track |
 | `Enter` | Skip the intro, recap or credits (while the button shows) |
+| `PageUp` | Previous chapter |
+| `PageDown` | Next chapter |
+| `Home` | Back to the start |
 | `I` | Video details |
 | `T` | Keep the window on top |
 | `Ctrl+O` | Open a film |

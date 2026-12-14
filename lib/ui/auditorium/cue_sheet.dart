@@ -38,6 +38,8 @@ String prettyKey(String k) => k
     .replaceAll('MediaPlayPause', 'Media Play')
     .replaceAll('MediaTrackNext', 'Media Next')
     .replaceAll('MediaTrackPrevious', 'Media Prev')
+    .replaceAll('PageUp', 'Page Up')
+    .replaceAll('PageDown', 'Page Down')
     .replaceAll('Escape', 'Esc');
 
 class CueSheet extends ConsumerWidget {
@@ -51,7 +53,7 @@ class CueSheet extends ConsumerWidget {
       onTap: () => ref.read(cueSheetProvider.notifier).set(false),
       child: ColoredBox(
         color: p.bg.withValues(alpha: 0.9),
-        // Scrolls: 21 cues overflow a phone and the 720×480 minimum window.
+        // Scrolls: the cues overflow a phone and the 720×480 minimum window.
         child: Center(
           child: SingleChildScrollView(
             padding: const EdgeInsets.all(Tokens.space4),

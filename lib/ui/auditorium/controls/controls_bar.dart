@@ -37,6 +37,14 @@ class ControlsData {
   final double rate;
   final int delayMs;
   final bool hasSubtitle, matched;
+
+  /// A subtitle search or download is running behind the film: the captions button turns a
+  /// small ring.
+  final bool subtitlesBusy;
+
+  /// Subtitles found online and not taken yet. Counted on the captions button while no
+  /// subtitle is showing (with one showing there is nothing to chase).
+  final int subtitleOffers;
   final List<double> detents;
   final Map<double, String> chapterTitles;
   final double? loopA, loopB;
@@ -79,6 +87,8 @@ class ControlsData {
     this.delayMs = 0,
     this.hasSubtitle = false,
     this.matched = false,
+    this.subtitlesBusy = false,
+    this.subtitleOffers = 0,
     this.detents = const [],
     this.chapterTitles = const {},
     this.loopA,
@@ -105,6 +115,13 @@ class ControlsData {
     final end = showRemaining ? '-${clockOf(duration - position)}' : clockOf(duration);
     return '${clockOf(position)} / $end';
   }
+
+  /// The right-hand end of a phone's seek bar: the film's length, or with [showRemaining]
+  /// what is left of it (`-58:25`).
+  String get clockEnd => showRemaining ? '-${clockOf(duration - position)}' : clockOf(duration);
+
+  /// What the captions button shows on its corner: nothing while a subtitle is on screen.
+  int get subtitleBadge => hasSubtitle ? 0 : subtitleOffers;
 }
 
 class ControlsActions {
@@ -332,39 +349,50 @@ class _TopBar extends StatelessWidget {
 
 /// Phones (and narrow windows): back, play, forward in the middle of the picture, with the
 /// previous / next film either side when the folder (or the device library) has one. With
-/// both present the row is 348 px: it fits a 360 px phone.
+/// either present the row is 348 px (it fits a 360 px phone): a film with only a next one, or
+/// only a previous one, keeps the other side's room empty, so the play button stays in the
+/// middle of the picture.
 class _CentreTransport extends StatelessWidget {
   final ControlsData data;
   final ControlsActions actions;
   const _CentreTransport({required this.data, required this.actions});
 
   @override
-  Widget build(BuildContext context) => Row(
-    mainAxisSize: MainAxisSize.min,
-    children: [
-      if (actions.onPrevious != null && data.hasPrevious)
-        CtlButton(icon: 'skip-back', label: 'Previous file', onTap: actions.onPrevious),
-      const SizedBox(width: Tokens.space4),
-      _Jump(
-        back: true,
-        seconds: data.seekStep,
-        onTap: () => actions.onSeekBy(Duration(seconds: -data.seekStep)),
-        size: 56,
-      ),
-      const SizedBox(width: Tokens.space6),
-      PlayButton(playing: data.playing, onTap: actions.onPlayPause, size: 68),
-      const SizedBox(width: Tokens.space6),
-      _Jump(
-        back: false,
-        seconds: data.seekStep,
-        onTap: () => actions.onSeekBy(Duration(seconds: data.seekStep)),
-        size: 56,
-      ),
-      const SizedBox(width: Tokens.space4),
-      if (actions.onNext != null && data.hasNext)
-        CtlButton(icon: 'skip-forward', label: 'Next file', onTap: actions.onNext),
-    ],
-  );
+  Widget build(BuildContext context) {
+    final previous = actions.onPrevious != null && data.hasPrevious;
+    final next = actions.onNext != null && data.hasNext;
+    const none = SizedBox(width: Tokens.targetMin, height: Tokens.targetMin);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (previous)
+          CtlButton(icon: 'skip-back', label: 'Previous file', onTap: actions.onPrevious)
+        else if (next)
+          none,
+        const SizedBox(width: Tokens.space4),
+        _Jump(
+          back: true,
+          seconds: data.seekStep,
+          onTap: () => actions.onSeekBy(Duration(seconds: -data.seekStep)),
+          size: 56,
+        ),
+        const SizedBox(width: Tokens.space6),
+        PlayButton(playing: data.playing, onTap: actions.onPlayPause, size: 68),
+        const SizedBox(width: Tokens.space6),
+        _Jump(
+          back: false,
+          seconds: data.seekStep,
+          onTap: () => actions.onSeekBy(Duration(seconds: data.seekStep)),
+          size: 56,
+        ),
+        const SizedBox(width: Tokens.space4),
+        if (next)
+          CtlButton(icon: 'skip-forward', label: 'Next file', onTap: actions.onNext)
+        else if (previous)
+          none,
+      ],
+    );
+  }
 }
 
 /// Back / forward by the seek step: a circular arrow with the number inside (plain digits:
@@ -427,6 +455,10 @@ class _BottomBar extends StatelessWidget {
     final p = House.paletteOf(context);
     final d = data;
     final a = actions;
+    // A phone carries the two times on the ends of the seek bar's own row (below), which
+    // leaves this row to the buttons; a film whose length is not known yet has no bar to
+    // stand beside, and keeps its one time here.
+    final timesOnBar = !d.desktop && d.duration > 0;
     final clock = Text(d.clock, softWrap: false, style: Txt.mono(Tokens.textSm, p.ink));
     // A tap swaps the film's length for the time left (remembered in Settings).
     final time = a.onToggleClock == null || d.duration <= 0
@@ -488,9 +520,11 @@ class _BottomBar extends StatelessWidget {
           label: d.muted ? 'Unmute' : 'Mute',
           onTap: a.onMute,
         ),
-      // The pressable clock brings its own side padding.
-      if (identical(time, clock)) const SizedBox(width: Tokens.space2),
-      time,
+      if (!timesOnBar) ...[
+        // The pressable clock brings its own side padding.
+        if (identical(time, clock)) const SizedBox(width: Tokens.space2),
+        time,
+      ],
     ];
     final tools = <Widget>[
       // Only when there is something to say: subtitles in time need no chip (Subtitles ›
@@ -511,14 +545,23 @@ class _BottomBar extends StatelessWidget {
           active: true,
           onTap: () => a.onMenu(AuditoriumMenu.more),
         ),
-      CtlButton(
-        icon: 'captions',
-        label: 'Subtitles (S)',
-        active:
-            d.hasSubtitle ||
-            d.openMenu == AuditoriumMenu.subtitles ||
-            d.openMenu == AuditoriumMenu.secondSubtitle,
-        onTap: () => a.onMenu(AuditoriumMenu.subtitles),
+      CtlBadge(
+        busy: d.subtitlesBusy,
+        count: d.subtitleBadge,
+        child: CtlButton(
+          icon: 'captions',
+          // The mark on the corner is a picture: the label says what it means.
+          label: d.subtitlesBusy
+              ? 'Subtitles (S): looking for subtitles'
+              : d.subtitleBadge > 0
+              ? 'Subtitles (S): ${d.subtitleBadge} found online'
+              : 'Subtitles (S)',
+          active:
+              d.hasSubtitle ||
+              d.openMenu == AuditoriumMenu.subtitles ||
+              d.openMenu == AuditoriumMenu.secondSubtitle,
+          onTap: () => a.onMenu(AuditoriumMenu.subtitles),
+        ),
       ),
       CtlButton(
         icon: 'audio-lines',
@@ -560,6 +603,27 @@ class _BottomBar extends StatelessWidget {
     // above it (which gives up as much padding, so nothing below moves).
     final strip = d.desktop ? Tokens.gateHeightDesktop : Tokens.gateHeight * 0.7;
     final hit = d.desktop || strip >= Tokens.targetMin ? strip : Tokens.targetMin;
+    final gate = FilmGate(
+      position: d.position,
+      duration: d.duration,
+      buffered: d.buffered,
+      buffering: d.buffering,
+      detents: d.detents,
+      chapterTitles: d.chapterTitles,
+      loopA: d.loopA,
+      loopB: d.loopB,
+      height: strip,
+      hitHeight: hit,
+      onSeek: a.onSeek,
+      onScrub: a.onScrub,
+      onScrubEnd: a.onScrubEnd,
+      onPreview: a.onSeekHover,
+      preview: seekPreview,
+    );
+    // Every digit as wide as the next (the font is monospaced), so a box the width of the
+    // film's length holds any time in it and the bar never changes length as the clock runs.
+    final widest = clockOf(d.duration).replaceAll(RegExp(r'\d'), '0');
+    final ends = Txt.mono(Tokens.textSm, p.ink);
     return _Scrim(
       top: false,
       child: SafeArea(
@@ -575,23 +639,46 @@ class _BottomBar extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               ?syncRule,
-              FilmGate(
-                position: d.position,
-                duration: d.duration,
-                buffered: d.buffered,
-                buffering: d.buffering,
-                detents: d.detents,
-                chapterTitles: d.chapterTitles,
-                loopA: d.loopA,
-                loopB: d.loopB,
-                height: strip,
-                hitHeight: hit,
-                onSeek: a.onSeek,
-                onScrub: a.onScrub,
-                onScrubEnd: a.onScrubEnd,
-                onPreview: a.onSeekHover,
-                preview: seekPreview,
-              ),
+              if (timesOnBar)
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    _BarTime(
+                      text: clockOf(d.position),
+                      widest: widest,
+                      style: ends,
+                      band: strip,
+                      height: hit,
+                      alignment: Alignment.centerRight,
+                    ),
+                    const SizedBox(width: Tokens.space2),
+                    Expanded(child: gate),
+                    // A tap swaps the film's length for the time left, as the desktop clock does.
+                    Pressable(
+                      label: d.showRemaining ? 'Show the total length' : 'Show the time remaining',
+                      onTap: a.onToggleClock,
+                      radius: Tokens.radiusFull,
+                      builder: (context, s) => AnimatedContainer(
+                        duration: Tokens.durFast,
+                        padding: const EdgeInsets.symmetric(horizontal: Tokens.space2),
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(Tokens.radiusFull),
+                          color: pressWash(p, s),
+                        ),
+                        child: _BarTime(
+                          text: d.clockEnd,
+                          widest: d.showRemaining ? '-$widest' : widest,
+                          style: ends,
+                          band: strip,
+                          height: hit,
+                          alignment: Alignment.centerLeft,
+                        ),
+                      ),
+                    ),
+                  ],
+                )
+              else
+                gate,
               const SizedBox(height: Tokens.space1),
               // Two groups; on a narrow phone the tools wrap under the transport, never overflow.
               SizedBox(
@@ -611,4 +698,43 @@ class _BottomBar extends StatelessWidget {
       ),
     );
   }
+}
+
+/// One of the two times at the ends of a phone's seek bar. It is as tall as the bar's touch
+/// area ([height]) and sets its words level with the line, which is drawn in the lowest
+/// [band] of it; as wide as [widest], whatever the time reads now.
+class _BarTime extends StatelessWidget {
+  final String text, widest;
+  final TextStyle style;
+  final double band, height;
+  final Alignment alignment;
+  const _BarTime({
+    required this.text,
+    required this.widest,
+    required this.style,
+    required this.band,
+    required this.height,
+    required this.alignment,
+  });
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    height: height,
+    child: Align(
+      alignment: Alignment.bottomCenter,
+      widthFactor: 1,
+      child: SizedBox(
+        height: band,
+        child: Stack(
+          alignment: alignment,
+          children: [
+            ExcludeSemantics(
+              child: Opacity(opacity: 0, child: Text(widest, softWrap: false, style: style)),
+            ),
+            Text(text, softWrap: false, style: style),
+          ],
+        ),
+      ),
+    ),
+  );
 }

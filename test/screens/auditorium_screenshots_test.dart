@@ -1,6 +1,6 @@
 // Screenshots of the Auditorium's overlay controls, rendered without a Player: the controls
 // are pure presentation (ControlsData in, ControlsActions out), drawn here over a stand-in
-// "picture". Tagged `screenshot` like screenshots_test.dart (screenshots.yml renders them).
+// film frame (a picture, not a flat colour: the controls are judged over what they sit on). Tagged `screenshot` like screenshots_test.dart (screenshots.yml renders them).
 @Tags(['screenshot'])
 library;
 
@@ -26,22 +26,16 @@ import 'package:marquee/ui/components/sync_rule.dart';
 
 import 'harness.dart';
 
-/// A warm dusk frame with a bright sky: the controls must read over both.
-Widget picture(Widget child) => Stack(
-  fit: StackFit.expand,
-  children: [
-    const DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [Color(0xFFE9D7B8), Color(0xFF8A5A3C), Color(0xFF1E1410)],
-        ),
-      ),
-    ),
-    child,
-  ],
-);
+/// [child] over a frame of a film. The night street by default (the controls over a dark
+/// picture); [FilmScene.office] is the bright one they must read over too.
+Future<Widget> picture(
+  WidgetTester t,
+  Widget child, {
+  FilmScene scene = FilmScene.nightStreet,
+}) async {
+  final film = await fakeFilmPicture(t, scene: scene);
+  return Stack(fit: StackFit.expand, children: [film, child]);
+}
 
 final _film = ControlsData(
   title: 'The Third Man (1949)',
@@ -321,7 +315,8 @@ void main() {
     await shoot(
       t,
       'auditorium_seek_preview_desktop',
-      picture(
+      await picture(
+        t,
         AuditoriumControls(
           data: _film,
           actions: ControlsActions.none(),
@@ -344,7 +339,8 @@ void main() {
     await shoot(
       t,
       'auditorium_seek_preview_bubble',
-      picture(
+      await picture(
+        t,
         const Center(
           child: Row(
             mainAxisSize: MainAxisSize.min,
@@ -369,7 +365,8 @@ void main() {
     await shoot(
       t,
       'auditorium_locked_phone_landscape',
-      picture(
+      await picture(
+        t,
         Stack(
           children: [
             Positioned(
@@ -389,7 +386,8 @@ void main() {
     await shoot(
       t,
       'auditorium_swipe_seek_phone_landscape',
-      picture(
+      await picture(
+        t,
         Align(
           alignment: const Alignment(0, -0.45),
           child: SeekReadout(time: clockOf(62 + 42), delta: signedClock(42)),
@@ -403,7 +401,8 @@ void main() {
     await shoot(
       t,
       'auditorium_details_phone_landscape',
-      picture(
+      await picture(
+        t,
         Stack(
           children: [
             AuditoriumControls(data: _phoneFilm, actions: _phoneActions()),
@@ -419,7 +418,8 @@ void main() {
     await shoot(
       t,
       'auditorium_controls_phone_portrait',
-      picture(
+      await picture(
+        t,
         AuditoriumControls(
           data: const ControlsData(
             title: 'Frieren S01E05 - Phantoms of the Dead',
@@ -447,7 +447,8 @@ void main() {
     await shoot(
       t,
       'auditorium_picture_adjust',
-      picture(
+      await picture(
+        t,
         Stack(
           children: [
             AuditoriumControls(
@@ -465,7 +466,8 @@ void main() {
     await shoot(
       t,
       'auditorium_picture_adjust_phone_landscape',
-      picture(
+      await picture(
+        t,
         Stack(
           children: [
             AuditoriumControls(
@@ -490,7 +492,8 @@ void main() {
       await shoot(
         t,
         'auditorium_menu_${name}_phone_landscape',
-        picture(
+        await picture(
+          t,
           Stack(
             children: [
               AuditoriumControls(
@@ -510,7 +513,8 @@ void main() {
     await shoot(
       t,
       'auditorium_menu_more_phone',
-      picture(
+      await picture(
+        t,
         Stack(
           children: [
             AuditoriumControls(
@@ -529,14 +533,10 @@ void main() {
     await shoot(
       t,
       'auditorium_gestures_phone_landscape',
-      picture(
-        Stack(
-          fit: StackFit.expand,
-          children: [
-            AuditoriumControls(data: _phoneFilm, actions: _phoneActions()),
-            GestureGuide(seekStep: 15, onDone: () {}),
-          ],
-        ),
+      await picture(
+        t,
+        // Alone: the player takes its controls away while the guide shows.
+        GestureGuide(seekStep: 15, onDone: () {}),
       ),
       size: _phoneLandscape,
     );
@@ -546,14 +546,10 @@ void main() {
     await shoot(
       t,
       'auditorium_gestures_phone',
-      picture(
-        Stack(
-          fit: StackFit.expand,
-          children: [
-            AuditoriumControls(data: _phoneFilm, actions: _phoneActions()),
-            GestureGuide(seekStep: 15, onDone: () {}),
-          ],
-        ),
+      await picture(
+        t,
+        // Alone: the player takes its controls away while the guide shows.
+        GestureGuide(seekStep: 15, onDone: () {}),
       ),
       size: _phonePortrait,
     );
@@ -563,7 +559,7 @@ void main() {
     await shoot(
       t,
       'auditorium_gestures_fewer_phone_landscape',
-      picture(GestureGuide(brightness: false, swipeToSeek: false, onDone: () {})),
+      await picture(t, GestureGuide(brightness: false, swipeToSeek: false, onDone: () {})),
       size: _phoneLandscape,
     );
   });
@@ -579,7 +575,8 @@ void main() {
       await shoot(
         t,
         'auditorium_sync_$name',
-        picture(
+        await picture(
+          t,
           AuditoriumControls(
             data: film.withState(syncOpen: true, delayMs: 350),
             actions: film.desktop ? ControlsActions.none() : _phoneActions(),
@@ -598,7 +595,8 @@ void main() {
     await shoot(
       t,
       'auditorium_sync_zero_phone',
-      picture(
+      await picture(
+        t,
         AuditoriumControls(
           data: _phoneFilm.withState(syncOpen: true),
           actions: _phoneActions(),
@@ -621,6 +619,7 @@ void main() {
           sentence: sentenceFor(ThreadingFailure.decodeFailed),
           fileName: 'Severance.S02E04.1080p.WEB.h264-GROUP.mkv',
           onRetry: () {},
+          onWithoutHardware: () {},
           onBack: () {},
         ),
         size: size,
@@ -638,7 +637,8 @@ void main() {
       await shoot(
         t,
         'auditorium_notice_$name',
-        picture(
+        await picture(
+          t,
           Stack(
             fit: StackFit.expand,
             children: [
@@ -657,7 +657,8 @@ void main() {
     await shoot(
       t,
       'auditorium_up_next_phone_landscape',
-      picture(
+      await picture(
+        t,
         Stack(
           children: [
             AuditoriumControls(data: _phoneFilm, actions: _phoneActions()),
@@ -682,7 +683,8 @@ void main() {
     await shoot(
       t,
       'auditorium_audio_menu',
-      picture(
+      await picture(
+        t,
         Stack(
           children: [
             AuditoriumControls(
@@ -700,7 +702,8 @@ void main() {
     await shoot(
       t,
       'auditorium_audio_menu_phone',
-      picture(
+      await picture(
+        t,
         Stack(
           children: [
             AuditoriumControls(
@@ -719,7 +722,8 @@ void main() {
     await shoot(
       t,
       'auditorium_details_skip_desktop',
-      picture(
+      await picture(
+        t,
         Stack(
           children: [
             AuditoriumControls(
@@ -757,7 +761,8 @@ void main() {
     await shoot(
       t,
       'auditorium_details_skip_phone',
-      picture(
+      await picture(
+        t,
         Stack(
           children: [
             AuditoriumControls(data: _phoneFilm, actions: _phoneActions()),
@@ -778,7 +783,8 @@ void main() {
     await shoot(
       t,
       'auditorium_skip_phone_landscape',
-      picture(
+      await picture(
+        t,
         Stack(
           children: [
             Positioned(
@@ -797,7 +803,7 @@ void main() {
     await shoot(
       t,
       'auditorium_controls_desktop',
-      picture(AuditoriumControls(data: _film, actions: ControlsActions.none())),
+      await picture(t, AuditoriumControls(data: _film, actions: ControlsActions.none())),
     );
   });
 
@@ -805,7 +811,8 @@ void main() {
     await shoot(
       t,
       'auditorium_controls_desktop_loop',
-      picture(
+      await picture(
+        t,
         AuditoriumControls(
           data: const ControlsData(
             title: 'Severance S02E03',
@@ -830,7 +837,8 @@ void main() {
     await shoot(
       t,
       'auditorium_controls_phone',
-      picture(
+      await picture(
+        t,
         AuditoriumControls(
           data: const ControlsData(
             title: 'Spirited Away',
@@ -849,11 +857,116 @@ void main() {
     );
   });
 
+  // A small phone on its side (640 x 360): the two times stand at the ends of the seek bar
+  // and every button is on one row under it.
+  testWidgets('auditorium controls, small phone landscape', (t) async {
+    await shoot(
+      t,
+      'auditorium_controls_phone_landscape_small',
+      await picture(
+        t,
+        AuditoriumControls(data: _phoneFilm, actions: _phoneActions()),
+        scene: FilmScene.valley,
+      ),
+      size: _phoneLandscape,
+    );
+  });
+
+  // Over the bright frame too: white walls behind white glyphs is the hard case.
+  testWidgets('auditorium controls over a bright picture, phone', (t) async {
+    await shoot(
+      t,
+      'auditorium_controls_bright_phone',
+      await picture(
+        t,
+        AuditoriumControls(data: _phoneFilm, actions: _phoneActions()),
+        scene: FilmScene.office,
+      ),
+      size: kPhone,
+    );
+  });
+
+  testWidgets('auditorium captions button while a search runs, phone landscape', (t) async {
+    await shoot(
+      t,
+      'auditorium_captions_busy_phone_landscape',
+      await picture(
+        t,
+        AuditoriumControls(
+          data: _phoneFilm.withState(hasSubtitle: false, subtitlesBusy: true),
+          actions: _phoneActions(),
+        ),
+      ),
+      size: _phoneLandscape,
+    );
+  });
+
+  for (final (name, size, film) in [
+    ('desktop', kDesktop, _film),
+    ('phone', kPhoneLandscape, _phoneFilm),
+  ]) {
+    testWidgets('auditorium captions button with subtitles found, $name', (t) async {
+      await shoot(
+        t,
+        'auditorium_captions_found_$name',
+        await picture(
+          t,
+          AuditoriumControls(
+            data: film.withState(hasSubtitle: false, subtitleOffers: 3),
+            actions: film.desktop ? ControlsActions.none() : _phoneActions(),
+          ),
+        ),
+        size: size,
+      );
+    });
+  }
+
+  // Only a next video (the first of a folder): the play button is still in the middle.
+  testWidgets('auditorium play button centred with next only, phone landscape', (t) async {
+    await shoot(
+      t,
+      'auditorium_controls_next_only_phone_landscape',
+      await picture(
+        t,
+        AuditoriumControls(
+          data: _phoneFilm.withState(hasPrevious: false),
+          actions: _phoneActions(),
+        ),
+      ),
+      size: _phoneLandscape,
+    );
+  });
+
+  // A double tap on the right third, twice: the wash part-way through its 320 ms, and the
+  // running total.
+  testWidgets('auditorium double-tap wash, phone landscape', (t) async {
+    await shoot(
+      t,
+      'auditorium_double_tap_wash_phone_landscape',
+      await picture(t, const SeekWash(forward: true, total: 30, still: 0.25)),
+      size: kPhoneLandscape,
+    );
+  });
+
+  testWidgets('auditorium double-tap wash back, narrow phone', (t) async {
+    await shoot(
+      t,
+      'auditorium_double_tap_wash_phone',
+      await picture(
+        t,
+        const SeekWash(forward: false, total: 15, still: 0.25),
+        scene: FilmScene.office,
+      ),
+      size: _phonePortrait,
+    );
+  });
+
   testWidgets('auditorium menu and up next', (t) async {
     await shoot(
       t,
       'auditorium_menu_up_next',
-      picture(
+      await picture(
+        t,
         Stack(
           children: [
             AuditoriumControls(
@@ -895,37 +1008,46 @@ extension on ControlsData {
   ControlsData copyWithMenu(AuditoriumMenu m) => withState(menu: m);
 
   /// The same film with a menu or the timing rule open.
-  ControlsData withState({AuditoriumMenu? menu, bool syncOpen = false, int? delayMs}) =>
-      ControlsData(
-        title: title,
-        position: position,
-        duration: duration,
-        buffered: buffered,
-        buffering: buffering,
-        playing: playing,
-        volume: volume,
-        muted: muted,
-        rate: rate,
-        delayMs: delayMs ?? this.delayMs,
-        hasSubtitle: hasSubtitle,
-        matched: matched,
-        detents: detents,
-        chapterTitles: chapterTitles,
-        loopA: loopA,
-        loopB: loopB,
-        hasPrevious: hasPrevious,
-        hasNext: hasNext,
-        fullscreen: fullscreen,
-        desktop: desktop,
-        showPip: showPip,
-        sleeping: sleeping,
-        fit: fit,
-        pictureAdjusted: pictureAdjusted,
-        pinned: pinned,
-        seekStep: seekStep,
-        showRemaining: showRemaining,
-        orientation: orientation,
-        openMenu: menu,
-        syncOpen: syncOpen,
-      );
+  ControlsData withState({
+    AuditoriumMenu? menu,
+    bool syncOpen = false,
+    int? delayMs,
+    bool? hasSubtitle,
+    bool? hasPrevious,
+    bool subtitlesBusy = false,
+    int subtitleOffers = 0,
+  }) => ControlsData(
+    title: title,
+    position: position,
+    duration: duration,
+    buffered: buffered,
+    buffering: buffering,
+    playing: playing,
+    volume: volume,
+    muted: muted,
+    rate: rate,
+    delayMs: delayMs ?? this.delayMs,
+    hasSubtitle: hasSubtitle ?? this.hasSubtitle,
+    matched: matched,
+    subtitlesBusy: subtitlesBusy,
+    subtitleOffers: subtitleOffers,
+    detents: detents,
+    chapterTitles: chapterTitles,
+    loopA: loopA,
+    loopB: loopB,
+    hasPrevious: hasPrevious ?? this.hasPrevious,
+    hasNext: hasNext,
+    fullscreen: fullscreen,
+    desktop: desktop,
+    showPip: showPip,
+    sleeping: sleeping,
+    fit: fit,
+    pictureAdjusted: pictureAdjusted,
+    pinned: pinned,
+    seekStep: seekStep,
+    showRemaining: showRemaining,
+    orientation: orientation,
+    openMenu: menu,
+    syncOpen: syncOpen,
+  );
 }
