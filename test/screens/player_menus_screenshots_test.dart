@@ -102,6 +102,15 @@ Widget _menuOver(
   ],
 );
 
+/// Scrolls the open menu until the row that says [label] is in it. (A list only builds the
+/// rows near what it shows, so a row far down is not there to be asked for at first.)
+Future<void> _scrollTo(WidgetTester t, String label) => t.dragUntilVisible(
+  find.text(label),
+  find.byType(ListView),
+  const Offset(0, -80),
+  maxIteration: 20,
+);
+
 /// (file suffix, size, platform, desktop).
 const _rooms = [
   ('phone', _smallPhoneLandscape, TargetPlatform.android, false),
@@ -133,7 +142,7 @@ void main() {
         size: size,
         platform: platform,
         overrides: _open(fakeFilm()),
-        act: (t) => t.ensureVisible(find.text('Settings')),
+        act: (t) => _scrollTo(t, 'Settings'),
       );
     });
 
@@ -146,7 +155,7 @@ void main() {
         size: size,
         platform: platform,
         overrides: _open(fakeFilm()),
-        act: (t) => t.ensureVisible(find.text('Hardware decoding')),
+        act: (t) => _scrollTo(t, 'Hardware decoding'),
       );
     });
   }
@@ -179,7 +188,7 @@ void main() {
       size: kPhoneLandscape,
       platform: TargetPlatform.android,
       overrides: _open(fakeFilm(), settings: const Settings(hwdec: 'no')),
-      act: (t) => t.ensureVisible(find.text('Hardware decoding')),
+      act: (t) => _scrollTo(t, 'Hardware decoding'),
     );
   });
 }

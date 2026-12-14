@@ -154,6 +154,11 @@ class _MenuPanelState extends State<MenuPanel> {
   /// False until the first step: the panel's own entrance brings the first list in.
   bool _stepped = false;
 
+  /// One key a list, for as long as the panel is open: the list that leaves moves out of the
+  /// layout (see [build]), and must take its state along or it would be gone in one frame
+  /// instead of fading out.
+  final _pages = <AuditoriumMenu, GlobalKey>{};
+
   @override
   void didUpdateWidget(MenuPanel old) {
     super.didUpdateWidget(old);
@@ -179,7 +184,7 @@ class _MenuPanelState extends State<MenuPanel> {
     final enter = _back ? AppearStyle.submenu.mirrored : AppearStyle.submenu;
     final exit = _back ? AppearStyle.submenu : AppearStyle.submenu.mirrored;
     Widget page(AuditoriumMenu m) => Appear(
-      key: ValueKey(m),
+      key: _pages.putIfAbsent(m, GlobalKey.new),
       show: m == current,
       style: m == current ? enter : exit,
       appearOnMount: _stepped,

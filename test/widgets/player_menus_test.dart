@@ -149,12 +149,15 @@ void main() {
   });
 
   testWidgets('on a small phone held sideways the found rows need no scrolling', (t) async {
+    // Measured in the app's own typefaces: in the test font every letter is a 16 px square
+    // and the labels would wrap.
+    await loadAppFonts();
     await _open(t, AuditoriumMenu.subtitles, film: fakeFilm(threading: _found));
     for (final row in ['English · by name', 'Hindi · by name', 'French · by name']) {
       expect(t.getRect(find.text(row)).bottom, lessThanOrEqualTo(360.0), reason: row);
     }
     expect(t.getRect(find.text(kFindSubtitlesOnline)).bottom, lessThanOrEqualTo(360.0));
-    expect(t.getRect(find.text(kSubtitleOptions)).top, lessThan(360.0));
+    expect(t.getRect(find.text(kSubtitleOptions)).bottom, lessThanOrEqualTo(360.0));
     await _close(t);
   });
 

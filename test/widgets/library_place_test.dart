@@ -219,10 +219,11 @@ void main() {
     await _open(t, allVideos: true, pixelRatio: ratio, frames: true);
     final step = thumbnailDecodeWidth(kLibraryRowThumb.width * ratio);
     expect(step, 400, reason: '128 px at 3x is 384, and the next step up is 400');
-    for (final name in ['Paprika', 'Chungking']) {
+    // Both rows are on the first screen. No `ensureVisible` here: it scrolls its row to the
+    // very top, and a lazy list then lets go of the rows above it.
+    for (final name in ['Chungking', 'Paprika']) {
       final row = find.byKey(ValueKey('lib-${_locator(name)}'));
-      await t.ensureVisible(row);
-      await t.pump();
+      expect(row, findsOneWidget);
       final images = t.widgetList<Image>(find.descendant(of: row, matching: find.byType(Image)));
       expect(images, isNotEmpty, reason: '$name has a frame');
       for (final image in images) {

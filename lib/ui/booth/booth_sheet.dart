@@ -149,8 +149,10 @@ class _BoothStageState extends ConsumerState<_BoothStage> {
       fit: StackFit.expand,
       children: [
         // A tap on the picture puts the panel away.
+        // (Keyed: when this goes, the panel after it must stay the widget it was, to leave.)
         if (open)
           Positioned.fill(
+            key: const ValueKey('away'),
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: _close,
@@ -159,6 +161,7 @@ class _BoothStageState extends ConsumerState<_BoothStage> {
           ),
         if (layout.side)
           Positioned(
+            key: const ValueKey('column'),
             top: layout.top,
             right: 0,
             bottom: 0,
@@ -167,6 +170,7 @@ class _BoothStageState extends ConsumerState<_BoothStage> {
           )
         else
           Positioned(
+            key: const ValueKey('sheet'),
             left: 0,
             right: 0,
             bottom: keyboard,
