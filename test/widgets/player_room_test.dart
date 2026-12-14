@@ -123,13 +123,15 @@ PlaybackState _at(
 
 const _tenMinutes = Duration(minutes: 10);
 
-/// Opens the room on a playing film. [desktop]: mouse and keyboard, else touch.
+/// Opens the room on a playing film. [desktop]: mouse and keyboard, else touch (a phone
+/// held sideways, unless [size] says otherwise).
 Future<(_Engine, _Session)> _open(
   WidgetTester t, {
   required bool desktop,
   PlaybackState? playback,
+  Size? size,
 }) async {
-  t.view.physicalSize = desktop ? kDesktop : kPhoneLandscape;
+  t.view.physicalSize = size ?? (desktop ? kDesktop : kPhoneLandscape);
   t.view.devicePixelRatio = 1;
   addTearDown(t.view.reset);
   final engine = _Engine(playback ?? _at(_tenMinutes));
@@ -314,7 +316,10 @@ void main() {
   testWidgets('a tap with the subtitle timing rule open puts the rule away, not the controls', (
     t,
   ) async {
-    final (_, session) = await _open(t, desktop: false);
+    // A phone held upright: there the picture has room left to tap between the top bar and
+    // the open rule. (Held sideways the two bars' scrims, which take the touches that land
+    // on them, nearly meet once the rule is open.)
+    final (_, session) = await _open(t, desktop: false, size: kPhone);
     // K: the subtitles one step later, and the rule opens to show it.
     await t.sendKeyEvent(LogicalKeyboardKey.keyK);
     await t.pump();
@@ -326,9 +331,11 @@ void main() {
     expect(_controlsShown(t), isTrue);
     expect(find.byType(SyncRule), findsOneWidget);
 
-    // The picture, above the rule and below the top bar. The rule takes room under the
-    // picture while it is mounted: it must never be left there behind hidden controls.
-    const picture = Offset(800, 86);
+    // The picture, well below the top bar and above the play button in the middle. The rule
+    // takes room under the picture while it is mounted: it must never be left there behind
+    // hidden controls.
+    const picture = Offset(206, 250);
+    expect(t.getRect(find.byType(SyncRule)).top, greaterThan(picture.dy + 100));
     await t.tapAt(picture);
     await t.pump();
     await t.pump(const Duration(milliseconds: 500));
