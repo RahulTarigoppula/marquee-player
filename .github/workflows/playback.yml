@@ -37,13 +37,13 @@ jobs:
       run:
         shell: bash              # Git Bash: the fixture script and `| tee` need it
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       # The fixtures depend only on the script that makes them. A hit skips chocolatey and
       # ffmpeg entirely, so a chocolatey outage cannot fail this job two runs in a row.
       - name: Restore the generated fixtures
         id: fixtures
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: build/playback-fixtures
           key: playback-fixtures-v1-${{ hashFiles('scripts/make-playback-fixtures.sh') }}
@@ -69,7 +69,7 @@ jobs:
       # Saved here, not in a post step: a failing TEST must not throw the fixtures away.
       - name: Save the fixtures
         if: steps.fixtures.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: build/playback-fixtures
           key: ${{ steps.fixtures.outputs.cache-primary-key }}
@@ -145,7 +145,7 @@ jobs:
             echo "::warning title=Real playback test failed (advisory)::See the job summary and the playback-evidence artifact."
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: playback-evidence
